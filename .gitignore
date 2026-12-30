@@ -1,0 +1,9 @@
+.venv/
+downloads/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.coverage
+.vdl-*
+*.part
+cookies.txt

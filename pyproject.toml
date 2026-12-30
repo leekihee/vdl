@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vdl"
+version = "0.1.0"
+description = "웹페이지에서 스트리밍 동영상 소스를 찾아 로컬에 내려받는 도구"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx[http2]>=0.28",
+    "playwright>=1.49",
+    "m3u8>=6.0",
+    "lxml>=5.3",
+    "pycryptodome>=3.21",
+    "beautifulsoup4>=4.12",
+    "rich>=13.9",
+    "truststore>=0.10",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "pytest-cov>=6.0",
+    "respx>=0.22",
+]
+
+[project.scripts]
+vdl = "vdl.cli:main"
+
+[project.gui-scripts]
+vdl-gui = "vdl.gui.app:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
