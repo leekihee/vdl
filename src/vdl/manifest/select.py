@@ -55,6 +55,7 @@ def select_variant(variants: Sequence[Variant], spec: str | None = None) -> Vari
 
     spec: "best"(기본) / "worst" / "720p" / "720"
     요청한 해상도가 없으면 그 이하 중 가장 높은 것, 그것도 없으면 가장 낮은 것.
+    소리만 든 선택지는 영상이 하나도 없을 때만 고른다.
     """
     if not variants:
         raise VariantSelectionError(
@@ -62,7 +63,9 @@ def select_variant(variants: Sequence[Variant], spec: str | None = None) -> Vari
             hint="매니페스트가 비어 있거나 파싱에 실패했습니다.",
         )
 
-    ordered = _sorted_desc(variants)
+    # 영상이 있는데 낮은 화질을 골랐다고 화면이 사라지면 안 된다
+    with_picture = [v for v in variants if not is_audio_only(v)]
+    ordered = _sorted_desc(with_picture or variants)
     normalized = (spec or "best").strip().lower()
 
     if normalized in {"best", "highest", "max"}:

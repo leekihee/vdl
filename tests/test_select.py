@@ -34,6 +34,16 @@ class TestSelectVariant:
     def test_worst_picks_lowest_resolution(self):
         assert select_variant(ALL, "worst") is V360
 
+    @pytest.mark.parametrize("spec", ["worst", "144p"])
+    def test_low_quality_request_does_not_drop_the_picture(self, spec):
+        # HLS 마스터에는 소리만 든 variant 가 섞여 있곤 한다
+        sound = Variant(url="a.m3u8", bandwidth=41_000, codecs="mp4a.40.2")
+        assert select_variant((*ALL, sound), spec) is V360
+
+    def test_sound_only_stream_is_still_selectable(self):
+        sound = Variant(url="a.m3u8", bandwidth=41_000, codecs="mp4a.40.2")
+        assert select_variant((sound,), "worst") is sound
+
     def test_exact_height_match(self):
         assert select_variant(ALL, "720p") is V720
         assert select_variant(ALL, "720") is V720
