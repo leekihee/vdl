@@ -231,3 +231,11 @@ def test_stop_button_saves_a_live_recording(make_app, tmp_path):
     job = app.store.get(job_id)
     assert job.state is JobState.DONE, job.message
     assert job.output_path.stat().st_size > 1000
+
+
+def test_mouse_wheel_does_not_change_the_quality(make_app):
+    app = make_app()
+    app.root.update()
+    app.ui.quality.event_generate("<MouseWheel>", delta=-120)
+    app.root.update()
+    assert app.ui.quality.get() == "최고 화질"

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 
 import httpx
@@ -29,7 +30,7 @@ from ..models import (
     SubtitleTrack,
 )
 from .browser_session import saved_cookies
-from .browser_sniff import sniff_page
+from .browser_sniff import SniffResult, sniff_page
 from .patterns import classify_content_type, classify_url, sniff_manifest
 from .static_scan import ScanResult, scan_html
 
@@ -37,6 +38,7 @@ _MAX_IFRAME_DEPTH = 2
 _MAX_IFRAMES_PER_PAGE = 3
 _MAX_PAGE_BYTES = 20_000_000
 _MAX_GUESSES = 5
+_MAX_WRITTEN = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,14 +267,35 @@ async def detect(
             hint="--no-browser 를 빼고 다시 실행하면 브라우저로 탐지합니다.",
         )
 
-    return await _detect_with_browser(page_url, config, title)
+    return await _detect_with_browser(page_url, client, config, title)
+
+
+async def _written_manifests(
+    client: httpx.AsyncClient, sniffed: SniffResult, config: Config
+) -> tuple[MediaSource, ...]:
+    """브라우저가 연 페이지에 적혀 있지만 아직 요청되지 않은 매니페스트.
+
+    화질별 주소를 적어두고 재생 중인 것만 요청하는 플레이어가 많다.
+    """
+    result = scan_html(sniffed.html, sniffed.final_url)
+    known = {s.url for s in sniffed.sources}
+    written = [
+        replace(s, context=replace(s.context, cookies=sniffed.cookies))
+        for s in result.sources
+        if s.kind is not MediaKind.DIRECT
+        and s.url not in known
+        and s.url not in result.weak
+    ][:_MAX_WRITTEN]
+    opened = await asyncio.gather(*(_opens(client, s, config) for s in written))
+    return tuple(s for s, ok in zip(written, opened, strict=True) if ok)
 
 
 async def _detect_with_browser(
-    page_url: str, config: Config, title: str | None
+    page_url: str, client: httpx.AsyncClient, config: Config, title: str | None
 ) -> DetectionResult:
     sniffed = await sniff_page(page_url, config)
-    if not sniffed.sources:
+    sources = (*sniffed.sources, *await _written_manifests(client, sniffed, config))
+    if not sources:
         raise DetectionError(
             f"스트리밍 소스를 찾지 못했습니다: {page_url}",
             hint=(
@@ -283,7 +306,7 @@ async def _detect_with_browser(
         )
 
     return DetectionResult(
-        sources=sniffed.sources,
+        sources=tuple(sorted(sources, key=lambda s: s.score, reverse=True)),
         title=sniffed.title or title,
         page_url=sniffed.final_url,
         method=DiscoveryMethod.BROWSER,

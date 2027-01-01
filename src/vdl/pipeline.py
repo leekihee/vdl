@@ -8,7 +8,7 @@ CLI 든 GUI 든 inspect() 와 run_download() 만 부르면 된다.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -22,6 +22,7 @@ from .download.subtitle_files import save_subtitles, select_subtitles
 from .errors import ConfigError, VariantSelectionError
 from .ffmpeg_setup import find_ffmpeg
 from .manifest.loader import StreamInfo, probe
+from .manifest.rank import promote_best_source
 from .manifest.select import (
     VariantRow,
     describe_variants,
@@ -93,11 +94,23 @@ async def inspect(
         force_browser=request.force_browser,
         skip_browser=request.skip_browser,
     )
+    if request.source_index is None:
+        sources = await promote_best_source(
+            detection.sources, request.quality, client, config
+        )
+        detection = replace(detection, sources=sources)
     reporter.show_sources(detection)
 
-    return await inspect_source(
+    inspection = await inspect_source(
         detection, request.source_index, client, config, reporter
     )
+    hls_count = sum(s.kind is MediaKind.HLS for s in detection.sources)
+    if hls_count == 1 and len(inspection.info.variants) == 1:
+        reporter.info(
+            "이 소스에는 화질이 하나뿐입니다. 더 높은 화질이 필요하면 "
+            "임베드나 개별 m3u8 대신 원래 영상 페이지 주소를 넣어보세요."
+        )
+    return inspection
 
 
 async def inspect_source(

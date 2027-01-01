@@ -6,6 +6,8 @@ import pytest
 
 from vdl.config import Config
 from vdl.detect.browser_sniff import sniff_page
+from vdl.detect.orchestrator import detect
+from vdl.http_client import open_client
 from vdl.models import MediaKind
 
 from .local_server import serve
@@ -46,3 +48,21 @@ async def test_page_without_video_yields_nothing(config):
     with serve(ROUTES) as (base, _):
         result = await sniff_page(f"{base}/none", config)
     assert result.sources == ()
+
+
+async def test_manifests_written_in_the_rendered_page_are_found(config):
+    """브라우저가 광고 영상만 요청해도 페이지에 적힌 m3u8 을 놓치지 않는다."""
+    script = (
+        "<script>fetch('/promo.mp4'); var media=["
+        r'{"u":"BASE\/gone.m3u8"},{"u":"BASE\/hls\/x.m3u8"}]</script>'
+    )
+
+    def watch(handler):
+        base = f"http://{handler.headers['host']}".replace("/", r"\/")
+        return 200, HTML, f"<html>{script.replace('BASE', base)}</html>".encode()
+
+    routes = {**ROUTES, "/watch": watch, "/promo.mp4": (200, "video/mp4", b"x" * 10)}
+    with serve(routes) as (base, _):
+        async with open_client(config) as client:
+            result = await detect(f"{base}/watch", client, config, force_browser=True)
+    assert [s.url for s in result.sources] == [f"{base}/hls/x.m3u8", f"{base}/promo.mp4"]

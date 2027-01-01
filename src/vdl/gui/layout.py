@@ -77,6 +77,8 @@ def _table(parent: ttk.Frame, columns, height: int) -> ttk.Treeview:
 def _picker(parent: ttk.Frame, values: tuple[str, ...], width: int) -> ttk.Combobox:
     box = ttk.Combobox(parent, values=values, state="readonly", width=width)
     box.current(0)
+    # 마우스 휠이 스치기만 해도 값이 바뀌어 모르는 새 최저 화질이 되곤 한다
+    box.bind("<MouseWheel>", lambda _: "break")
     return box
 
 

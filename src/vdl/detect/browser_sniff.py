@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass, replace
 
 from ..config import Config
-from ..cookies import from_playwright
+from ..cookies import Cookie, from_playwright
 from ..errors import DetectionError
 from ..models import (
     DiscoveryMethod,
@@ -61,6 +61,8 @@ class SniffResult:
     title: str | None
     final_url: str
     subtitles: tuple[SubtitleTrack, ...] = ()
+    html: str = ""
+    cookies: tuple[Cookie, ...] = ()
 
 
 def _describe_nav_error(message: str) -> str | None:
@@ -219,9 +221,12 @@ async def sniff_page(page_url: str, config: Config) -> SniffResult:
         await _wait_for_media(page, collector, config)
 
         title = (await page.title() or "").strip()
+        cookies = from_playwright(await context.cookies())
         return SniffResult(
-            sources=collector.results(from_playwright(await context.cookies())),
+            sources=collector.results(cookies),
             title=title or None,
             final_url=page.url,
             subtitles=await _read_tracks(page),
+            html=await page.content(),
+            cookies=cookies,
         )
