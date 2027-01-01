@@ -27,9 +27,9 @@ from .units import parse_rate, parse_span
 
 _EPILOG = """\
 예시:
-  vdl "https://example.com/watch/123"              탐지 후 화질을 골라 받기
-  vdl "https://example.com/watch/123" --best       최고 화질로 바로 받기
-  vdl "https://example.com/watch/123" -q 720p -y   720p 로 묻지 않고 받기
+  vdl "https://example.com/watch/123"              최고 화질로 바로 받기
+  vdl "https://example.com/watch/123" --ask        탐지 후 화질을 골라 받기
+  vdl "https://example.com/watch/123" -q 720p      720p 로 받기
   vdl "https://example.com/watch/123" --list       무엇이 있는지만 확인
   vdl "https://cdn.example.com/x/master.m3u8"      매니페스트 주소 직접 입력
   vdl "https://example.com/watch/123" --headed     브라우저를 보면서 디버깅
@@ -65,7 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     picking = parser.add_argument_group("선택")
     picking.add_argument(
         "-q", "--quality", default=None,
-        help="화질 지정: best / worst / 720p 등 (기본값: 물어봄)",
+        help="화질 지정: best / worst / 720p 등 (기본값: best)",
+    )
+    picking.add_argument(
+        "--ask", action="store_true", help="탐지한 화질 목록에서 직접 고릅니다"
     )
     picking.add_argument("--best", action="store_true", help="-q best 와 같습니다")
     picking.add_argument(
@@ -220,15 +223,19 @@ def _should_prompt(args: argparse.Namespace) -> bool:
         return False
     if args.audio:
         return False
-    return sys.stdin.isatty()
+    return args.ask and sys.stdin.isatty()
 
 
 def _ask_variant(reporter: Reporter, count: int) -> int:
     choices = [str(i) for i in range(1, count + 1)]
-    answer = Prompt.ask(
-        "받을 화질 번호를 고르세요", choices=choices, default="1",
-        console=reporter.console,
-    )
+    try:
+        answer = Prompt.ask(
+            "받을 화질 번호를 고르세요", choices=choices, default="1",
+            console=reporter.console,
+        )
+    except EOFError:  # Windows 의 NUL 은 터미널로 보이지만 입력이 없다
+        reporter.warn("입력을 받을 수 없어 최고 화질로 받습니다.")
+        return 1
     return int(answer)
 
 

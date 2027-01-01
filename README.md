@@ -48,11 +48,11 @@ winget이 PATH를 고쳐도 **이미 열려 있던 터미널에는 반영되지 
 ## 사용법
 
 ```bash
-# 탐지 후 화질을 골라서 받기
+# 최고 화질로 바로 받기
 vdl "https://example.com/watch/123"
 
-# 최고 화질로 묻지 않고 바로 받기
-vdl "https://example.com/watch/123" --best -y
+# 탐지 후 화질을 골라서 받기
+vdl "https://example.com/watch/123" --ask
 
 # 720p로, 다른 폴더에 저장
 vdl "https://example.com/watch/123" -q 720p -y -o "D:/videos"
@@ -191,6 +191,7 @@ powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1
 |---|---|
 | `-q, --quality` | `best` / `worst` / `720p` 등. 정확히 없으면 그 이하 중 최고 화질 |
 | `--best` | `-q best` 와 같음 |
+| `--ask` | 탐지한 화질 목록에서 직접 선택 (기본은 묻지 않고 최고 화질) |
 | `-n, --number` | 화질 목록의 번호로 선택 |
 | `-s, --source` | 소스가 여러 개일 때 번호로 선택 (기본 1번) |
 | `--lang` | 오디오 언어 (`ko`, `en` 등) |

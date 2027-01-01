@@ -6,9 +6,9 @@ import time
 
 import pytest
 
-from vdl.cli import main
+from vdl.cli import _ask_variant, _should_prompt, build_parser, main
 from vdl.errors import ConfigError
-from vdl.progress import SpeedMeter, format_eta
+from vdl.progress import Reporter, SpeedMeter, format_eta
 from vdl.ratelimit import RateLimiter
 from vdl.units import parse_rate, parse_span
 
@@ -105,3 +105,27 @@ async def test_first_interrupt_saves_the_recording_second_one_aborts():
         assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
     finally:
         signal.signal(signal.SIGINT, original)
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ([], False),
+        (["--ask"], True),
+        (["--ask", "-y"], False),
+        (["--ask", "-q", "720p"], False),
+        (["--ask", "--audio", "mp3"], False),
+    ],
+)
+def test_quality_is_asked_only_on_request(monkeypatch, options, expected):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    args = build_parser().parse_args(["https://example.com", *options])
+    assert _should_prompt(args) is expected
+
+
+def test_question_without_an_answer_means_best(monkeypatch):
+    def no_input(*_args):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_input)
+    assert _ask_variant(Reporter(), 3) == 1
