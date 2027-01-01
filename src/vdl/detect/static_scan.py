@@ -11,8 +11,13 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from ..models import DiscoveryMethod, MediaSource, RequestContext
-from .patterns import classify_url, find_media_urls, is_likely_noise
+from ..models import DiscoveryMethod, MediaSource, RequestContext, SubtitleTrack
+from .patterns import (
+    classify_url,
+    find_media_urls,
+    find_relative_media_urls,
+    is_likely_noise,
+)
 
 # 미디어 주소가 자주 들어가는 meta 태그
 _META_KEYS = (
@@ -46,6 +51,32 @@ class ScanResult:
     sources: tuple[MediaSource, ...]
     iframes: tuple[str, ...]
     title: str | None
+    # 스크립트 문자열에서 추측한 주소들. 실제로 열리는지 확인이 필요하다.
+    weak: frozenset[str] = frozenset()
+    subtitles: tuple[SubtitleTrack, ...] = ()
+
+
+def _extract_subtitles(
+    soup: BeautifulSoup, page_url: str
+) -> tuple[SubtitleTrack, ...]:
+    """<track> 태그의 자막을 모은다."""
+    found: dict[str, SubtitleTrack] = {}
+    for tag in soup.find_all("track"):
+        src = (tag.get("src") or "").strip()
+        kind = (tag.get("kind") or "subtitles").lower()
+        if not src or kind not in {"subtitles", "captions"}:
+            continue
+        url = urljoin(page_url, src)
+        found.setdefault(
+            url,
+            SubtitleTrack(
+                url=url,
+                language=tag.get("srclang") or None,
+                name=tag.get("label") or None,
+                is_default=tag.has_attr("default"),
+            ),
+        )
+    return tuple(found.values())
 
 
 def _extract_title(soup: BeautifulSoup) -> str | None:
@@ -117,7 +148,11 @@ def scan_html(html: str, page_url: str) -> ScanResult:
     sources: list[MediaSource] = []
     seen: set[str] = set()
 
-    for candidate in _candidate_urls(soup, html):
+    firm = _candidate_urls(soup, html)
+    guesses = find_relative_media_urls(html)
+    firm_urls = {urljoin(page_url, value) for value in firm}
+
+    for candidate in (*firm, *guesses):
         absolute = urljoin(page_url, candidate)
         if absolute in seen or is_likely_noise(absolute):
             continue
@@ -144,4 +179,6 @@ def scan_html(html: str, page_url: str) -> ScanResult:
         sources=tuple(sources),
         iframes=_extract_iframes(soup, page_url),
         title=title,
+        weak=frozenset(s.url for s in sources if s.url not in firm_urls),
+        subtitles=_extract_subtitles(soup, page_url),
     )

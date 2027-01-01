@@ -9,8 +9,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Mapping
+from urllib.parse import urlsplit
 
-# 요청 헤더 중 다른 오리진으로 재사용하면 안 되는 것들
+from .cookies import Cookie, cookie_header
+
+# 요청 헤더 중 그대로 재사용하면 안 되는 것들
 _VOLATILE_HEADERS = frozenset(
     {
         "host",
@@ -23,8 +26,28 @@ _VOLATILE_HEADERS = frozenset(
         ":method",
         ":path",
         ":scheme",
+        # 브라우저는 br/zstd 를 받지만 httpx 는 풀지 못한다
+        "accept-encoding",
+        # 특정 요청 한 번에만 의미가 있는 조건들
+        "range",
+        "if-range",
+        "if-none-match",
+        "if-modified-since",
     }
 )
+
+# 받은 호스트를 벗어나면 안 되는 인증 정보
+_CREDENTIAL_HEADERS = ("cookie", "authorization")
+
+
+def _may_share_credentials(origin: str | None, target: str) -> bool:
+    """origin 에 보냈던 인증 정보를 target 에도 보내도 되는지."""
+    if not origin:
+        return False
+    source, dest = urlsplit(origin), urlsplit(target)
+    if (source.hostname or "").lower() != (dest.hostname or "").lower():
+        return False
+    return not (source.scheme == "https" and dest.scheme != "https")
 
 
 class MediaKind(str, Enum):
@@ -60,6 +83,21 @@ class RequestContext:
 
     headers: Mapping[str, str] = field(default_factory=dict)
     page_url: str | None = None
+    # 위 헤더가 실제로 전송됐던 주소. 인증 정보를 어디까지 보낼지 판단한다.
+    origin_url: str | None = None
+    cookies: tuple[Cookie, ...] = ()
+
+    def headers_for(self, url: str) -> dict[str, str]:
+        """url 에 보낼 헤더. 인증 정보는 허용된 곳에만 붙인다."""
+        out = self.merged()
+        if not _may_share_credentials(self.origin_url or self.page_url, url):
+            for name in _CREDENTIAL_HEADERS:
+                out.pop(name, None)
+        if "cookie" not in out:
+            stored = cookie_header(self.cookies, url)
+            if stored:
+                out["cookie"] = stored
+        return out
 
     def merged(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         """재사용 가능한 헤더만 골라 소문자 키로 정규화해 반환한다."""
@@ -185,6 +223,23 @@ class AudioTrack:
     name: str | None = None
     is_default: bool = False
     channels: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SubtitleTrack:
+    """자막 트랙 하나. segments 가 비어 있으면 url 을 읽어야 한다."""
+
+    url: str
+    language: str | None = None
+    name: str | None = None
+    group_id: str | None = None
+    is_default: bool = False
+    is_playlist: bool = False
+    segments: tuple[Segment, ...] = ()
+
+    @property
+    def label(self) -> str:
+        return self.language or self.name or "und"
 
 
 @dataclass(frozen=True, slots=True)

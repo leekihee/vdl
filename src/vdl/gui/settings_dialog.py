@@ -3,42 +3,37 @@
 from __future__ import annotations
 
 import tkinter as tk
-from dataclasses import dataclass, replace
+from dataclasses import fields, replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from ..config import Config
 from ..errors import ConfigError
+from .settings import MAX_PARALLEL, Settings
 
+_SUBTITLE_CHOICES = (
+    ("받지 않음", "none"),
+    (".srt 파일로 저장", "file"),
+    ("영상에 포함", "embed"),
+)
 
-@dataclass(frozen=True, slots=True)
-class Settings:
-    """GUI 가 들고 있는 설정. Config 로 변환해서 파이프라인에 넘긴다."""
+# (이름, 설정 항목, 최소, 최대, 증가폭)
+_NUMBERS = (
+    ("동시 작업 수", "parallel", 1, MAX_PARALLEL, 1),
+    ("작업당 동시 연결 수", "concurrency", 1, 64, 1),
+    ("속도 제한 (MB/s, 0=없음)", "limit_mb", 0, 1000, 0.5),
+    ("라이브 녹화 시간 (분, 0=끝까지)", "live_minutes", 0, 1440, 5),
+    ("재시도 횟수", "retries", 0, 20, 1),
+    ("요청 제한시간 (초)", "timeout", 1, 600, 5),
+    ("브라우저 대기 (초)", "browser_wait", 0, 120, 1),
+)
 
-    output_dir: Path
-    concurrency: int = 8
-    retries: int = 4
-    timeout: float = 30.0
-    browser_wait: float = 8.0
-    headed: bool = False
-    keep_temp: bool = False
-    container: str = ".mp4"
+_CHECKS = (
+    ("저장한 로그인 세션 사용 (메인 창의 '로그인'으로 저장)", "use_login"),
+    ("브라우저 창을 띄워서 보여주기 (탐지가 안 될 때 확인용)", "headed"),
+    ("임시 세그먼트 폴더 남기기", "keep_temp"),
+)
 
-    @classmethod
-    def default(cls) -> "Settings":
-        return cls(output_dir=Path.cwd() / "downloads")
-
-    def to_config(self) -> Config:
-        """검증까지 마친 Config 를 만든다."""
-        return Config.create(
-            output_dir=self.output_dir,
-            concurrency=self.concurrency,
-            retries=self.retries,
-            timeout=self.timeout,
-            browser_wait=self.browser_wait,
-            headed=self.headed,
-            keep_temp=self.keep_temp,
-        )
+_INTEGERS = frozenset({"parallel", "concurrency", "retries"})
 
 
 class SettingsDialog(tk.Toplevel):
@@ -53,15 +48,16 @@ class SettingsDialog(tk.Toplevel):
 
         self.result: Settings | None = None
         self._settings = settings
-
-        self._output = tk.StringVar(value=str(settings.output_dir))
-        self._concurrency = tk.IntVar(value=settings.concurrency)
-        self._retries = tk.IntVar(value=settings.retries)
-        self._timeout = tk.DoubleVar(value=settings.timeout)
-        self._wait = tk.DoubleVar(value=settings.browser_wait)
-        self._headed = tk.BooleanVar(value=settings.headed)
-        self._keep_temp = tk.BooleanVar(value=settings.keep_temp)
-        self._container = tk.StringVar(value=settings.container)
+        self._vars: dict[str, tk.Variable] = {}
+        for field in fields(settings):
+            value = getattr(settings, field.name)
+            if isinstance(value, bool):
+                self._vars[field.name] = tk.BooleanVar(self, value=value)
+            else:
+                text = f"{value:g}" if isinstance(value, float) else str(value)
+                self._vars[field.name] = tk.StringVar(self, value=text)
+        labels = {mode: label for label, mode in _SUBTITLE_CHOICES}
+        self._vars["subtitles"].set(labels[settings.subtitles])
 
         self._build()
         self.bind("<Return>", lambda _: self._save())
@@ -72,108 +68,106 @@ class SettingsDialog(tk.Toplevel):
         frame.grid(row=0, column=0, sticky="nsew")
         frame.columnconfigure(1, weight=1)
 
-        row = 0
-        ttk.Label(frame, text="저장 폴더").grid(row=row, column=0, sticky="w", pady=4)
-        path_box = ttk.Frame(frame)
-        path_box.grid(row=row, column=1, sticky="ew", pady=4)
-        path_box.columnconfigure(0, weight=1)
-        ttk.Entry(path_box, textvariable=self._output, width=42).grid(
-            row=0, column=0, sticky="ew"
+        self._path_row(frame, "저장 폴더", "output_dir", self._browse_folder)
+        self._combo_row(frame, "저장 형식", "container", (".mp4", ".mkv"))
+        self._combo_row(
+            frame, "자막", "subtitles", tuple(label for label, _ in _SUBTITLE_CHOICES)
         )
-        ttk.Button(path_box, text="찾아보기", command=self._browse, width=10).grid(
-            row=0, column=1, padx=(6, 0)
+        self._label(frame, "자막 언어 (예: ko,en / 비우면 전부)")
+        ttk.Entry(frame, textvariable=self._vars["subtitle_languages"], width=16).grid(
+            row=self._row(frame), column=1, sticky="w", pady=4
         )
+        for label, name, low, high, step in _NUMBERS:
+            self._label(frame, label)
+            ttk.Spinbox(
+                frame, from_=low, to=high, increment=step,
+                textvariable=self._vars[name], width=10,
+            ).grid(row=self._row(frame), column=1, sticky="w", pady=4)
+        self._path_row(frame, "쿠키 파일 (cookies.txt)", "cookies_file", self._browse_cookies)
 
-        row += 1
-        self._spin(frame, row, "동시 다운로드 수", self._concurrency, 1, 64)
-        row += 1
-        self._spin(frame, row, "재시도 횟수", self._retries, 0, 20)
-        row += 1
-        self._spin(frame, row, "요청 제한시간(초)", self._timeout, 1, 600, decimal=True)
-        row += 1
-        self._spin(frame, row, "브라우저 대기(초)", self._wait, 0, 120, decimal=True)
+        for label, name in _CHECKS:
+            row = frame.grid_size()[1]
+            ttk.Checkbutton(frame, text=label, variable=self._vars[name]).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=2
+            )
 
-        row += 1
-        ttk.Label(frame, text="저장 형식").grid(row=row, column=0, sticky="w", pady=4)
-        ttk.Combobox(
-            frame,
-            textvariable=self._container,
-            values=[".mp4", ".mkv"],
-            state="readonly",
-            width=10,
-        ).grid(row=row, column=1, sticky="w", pady=4)
-
-        row += 1
-        ttk.Checkbutton(
-            frame,
-            text="브라우저 창을 띄워서 보여주기 (탐지가 안 될 때 확인용)",
-            variable=self._headed,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 2))
-
-        row += 1
-        ttk.Checkbutton(
-            frame,
-            text="임시 세그먼트 폴더 남기기",
-            variable=self._keep_temp,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
-
-        row += 1
         buttons = ttk.Frame(frame)
-        buttons.grid(row=row, column=0, columnspan=2, sticky="e", pady=(16, 0))
-        ttk.Button(buttons, text="취소", command=self.destroy, width=10).grid(
-            row=0, column=0, padx=(0, 6)
+        buttons.grid(
+            row=frame.grid_size()[1], column=0, columnspan=2, sticky="e", pady=(16, 0)
         )
-        ttk.Button(buttons, text="저장", command=self._save, width=10).grid(
-            row=0, column=1
+        ttk.Button(buttons, text="취소", command=self.destroy, width=10).pack(side="left")
+        ttk.Button(buttons, text="저장", command=self._save, width=10).pack(
+            side="left", padx=(6, 0)
         )
 
-    def _spin(
-        self,
-        parent: ttk.Frame,
-        row: int,
-        label: str,
-        variable: tk.Variable,
-        low: float,
-        high: float,
-        decimal: bool = False,
+    @staticmethod
+    def _label(frame: ttk.Frame, text: str) -> None:
+        """새 줄을 시작한다."""
+        ttk.Label(frame, text=text).grid(
+            row=frame.grid_size()[1], column=0, sticky="w", pady=4, padx=(0, 12)
+        )
+
+    @staticmethod
+    def _row(frame: ttk.Frame) -> int:
+        """방금 시작한 줄의 번호."""
+        return frame.grid_size()[1] - 1
+
+    def _combo_row(
+        self, frame: ttk.Frame, label: str, name: str, values: tuple[str, ...]
     ) -> None:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=4)
-        ttk.Spinbox(
-            parent,
-            from_=low,
-            to=high,
-            textvariable=variable,
-            width=10,
-            increment=0.5 if decimal else 1,
-        ).grid(row=row, column=1, sticky="w", pady=4)
+        self._label(frame, label)
+        ttk.Combobox(
+            frame, textvariable=self._vars[name], values=values,
+            state="readonly", width=16,
+        ).grid(row=self._row(frame), column=1, sticky="w", pady=4)
 
-    def _browse(self) -> None:
+    def _path_row(self, frame: ttk.Frame, label: str, name: str, browse) -> None:
+        self._label(frame, label)
+        box = ttk.Frame(frame)
+        box.grid(row=self._row(frame), column=1, sticky="ew", pady=4)
+        ttk.Entry(box, textvariable=self._vars[name], width=42).pack(side="left")
+        ttk.Button(box, text="찾아보기", command=browse, width=10).pack(
+            side="left", padx=(6, 0)
+        )
+
+    def _browse_folder(self) -> None:
         chosen = filedialog.askdirectory(
-            parent=self, initialdir=self._output.get(), title="저장 폴더 선택"
+            parent=self, initialdir=self._vars["output_dir"].get(), title="저장 폴더 선택"
         )
         if chosen:
-            self._output.set(chosen)
+            self._vars["output_dir"].set(chosen)
+
+    def _browse_cookies(self) -> None:
+        chosen = filedialog.askopenfilename(
+            parent=self, title="쿠키 파일 선택", filetypes=[("cookies.txt", "*.txt")]
+        )
+        if chosen:
+            self._vars["cookies_file"].set(chosen)
+
+    def collect(self) -> Settings:
+        """입력값을 모아 검증한다. 문제가 있으면 ValueError/ConfigError."""
+        values: dict[str, object] = {
+            name: variable.get() for name, variable in self._vars.items()
+        }
+        for _, name, *_ in _NUMBERS:
+            number = float(str(values[name]))
+            if name in _INTEGERS and not number.is_integer():
+                raise ValueError(f"정수여야 합니다: {values[name]}")
+            values[name] = int(number) if name in _INTEGERS else number
+        values["output_dir"] = Path(str(values["output_dir"])).expanduser()
+        values["subtitles"] = dict(_SUBTITLE_CHOICES)[str(values["subtitles"])]
+        values["cookies_file"] = str(values["cookies_file"]).strip()
+        candidate = replace(self._settings, **values)
+        candidate.validate()
+        return candidate
 
     def _save(self) -> None:
         try:
-            candidate = replace(
-                self._settings,
-                output_dir=Path(self._output.get()).expanduser(),
-                concurrency=int(self._concurrency.get()),
-                retries=int(self._retries.get()),
-                timeout=float(self._timeout.get()),
-                browser_wait=float(self._wait.get()),
-                headed=bool(self._headed.get()),
-                keep_temp=bool(self._keep_temp.get()),
-                container=self._container.get(),
-            )
-            candidate.to_config()  # 여기서 검증된다
-        except (tk.TclError, ValueError) as exc:
+            self.result = self.collect()
+        except ValueError as exc:
             messagebox.showerror("설정 오류", f"숫자를 확인해 주세요.\n{exc}", parent=self)
             return
         except ConfigError as exc:
             messagebox.showerror("설정 오류", str(exc), parent=self)
             return
-
-        self.result = candidate
         self.destroy()

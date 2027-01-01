@@ -65,7 +65,37 @@ vdl "https://cdn.example.com/hls/master.m3u8" --best -y
 
 # 탐지가 안 될 때 브라우저를 직접 보면서 확인
 vdl "https://example.com/watch/123" --headed --wait 20
+
+# 여러 개를 차례로 받기 (하나가 실패해도 나머지는 계속)
+vdl "주소1" "주소2" -i list.txt --best -y
+
+# 소리만 저장
+vdl "https://example.com/watch/123" --audio mp3
+
+# 한국어 자막을 .srt 로 함께 저장 (embed 면 영상 안에 포함)
+vdl "https://example.com/watch/123" --subs file --sub-lang ko
+
+# 라이브 30분 녹화 (시간을 빼면 Ctrl+C 를 누를 때까지)
+vdl "https://example.com/live" --record 30m
 ```
+
+### 라이브 녹화
+
+방송 끝에서 조각 3개쯤 앞부터 따라가며 녹화합니다. 녹화 중 **Ctrl+C 를 한 번 누르면
+멈추고 그때까지를 파일로 저장**하고, 한 번 더 누르면 저장하지 않고 중단합니다.
+
+### 로그인이 필요한 사이트
+
+```bash
+vdl --login "https://example.com/login"            # 창에서 직접 로그인하고 창을 닫기
+vdl "https://example.com/watch/123" --use-login    # 저장한 세션으로 받기
+vdl --forget-login                                 # 저장한 세션 지우기
+```
+
+비밀번호는 vdl 이 다루지 않습니다. 대신 로그인된 상태(쿠키)가 `~/.vdl` 에 남고, 그중
+일부는 **암호화되지 않습니다.** 여럿이 쓰는 PC에서는 다 쓴 뒤 `--forget-login` 을 실행하세요.
+이미 가진 `cookies.txt`(Netscape 형식)가 있으면 `--cookies cookies.txt` 로 쓸 수 있습니다.
+쿠키는 그 쿠키가 속한 사이트에만 보냅니다.
 
 ---
 
@@ -92,19 +122,26 @@ powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1
 > 한글인데 ANSI 코드페이지가 한국어가 아니면(예: cp1252) 저장이 실패하므로,
 > 스크립트는 ASCII 임시 경로에 만든 뒤 .NET 으로 옮깁니다.
 
-주소를 넣고 **추가**를 누르면 목록에 쌓이고 위에서부터 하나씩 받습니다.
+주소를 넣고 **추가**를 누르면 목록에 쌓이고 위에서부터 받습니다. 한 번에 몇 개를 받을지는
+설정의 **동시 작업 수**(기본 1, 최대 5)로 정합니다. **여러 개…** 를 누르면 글을 통째로
+붙여넣어도 주소만 골라 추가합니다. 옆의 목록에서 영상 대신 소리(m4a, mp3)만 받을 수 있습니다.
 
 | 화질 선택 | 동작 |
 |---|---|
 | 최고 화질 / 최저 화질 / 720p 등 | 탐지가 끝나면 묻지 않고 바로 받습니다 |
-| 고를게요 (탐지 후 선택) | 탐지 후 **화질 선택 필요** 상태로 멈춥니다. 아래 표에서 고르고 `이 화질로 받기` |
+| 고를게요 (탐지 후 선택) | 탐지 후 **화질 선택 필요** 상태로 멈춥니다. 아래 표에서 고르고 `이 화질로 받기`. 소스가 여러 개면 표 위의 **소스** 목록에서 바꿔볼 수 있습니다 |
 
 - **취소** — 진행 중인 작업을 멈춥니다. 받아둔 조각은 남습니다.
 - **재시도** — 실패하거나 취소한 작업을 다시 큐에 넣습니다. 이미 받은 조각은 건너뜁니다.
-- **일시정지** — 새 작업 시작을 멈춥니다. 진행 중인 것은 끝까지 갑니다.
+- **일시정지 / 시작** — 새 작업 시작을 멈추거나 다시 시작합니다. 진행 중인 것은 끝까지 갑니다.
+- **녹화 저장** — 라이브 녹화를 멈추고 그때까지를 파일로 만듭니다. `취소`는 저장하지 않습니다.
+- **로그인…** — 열리는 창에서 로그인하고 닫으면 세션을 저장합니다.
 - **완료 정리** — 끝난 작업을 목록에서 치웁니다.
 - **로그 탭** — 작업별 탐지·다운로드 기록. 실패 원인이 여기 남습니다.
-- **설정** — 저장 폴더, 동시 다운로드 수, 재시도, 제한시간, 브라우저 창 표시 여부.
+- **설정** — 저장 폴더와 형식(mp4/mkv), 자막, 동시 작업 수, 속도 제한, 라이브 녹화 시간, 쿠키 파일 등.
+
+설정과 끝나지 않은 작업은 `~/.vdl/gui.json` 에 저장되어 창을 닫았다 열어도 남습니다.
+되살아난 작업은 저절로 시작하지 않으니 **시작**을 누르세요.
 
 다운로드는 전부 별도 스레드의 asyncio 루프에서 돌고 화면은 이벤트만 받아 그립니다.
 그래서 받는 중에도 창이 멈추지 않고 다른 작업을 추가하거나 취소할 수 있습니다.
@@ -140,6 +177,9 @@ powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1
 받은 것은 건너뛰고 빠진 것만 받습니다.** 이삿짐을 박스 단위로 옮기는 것과 같아서
 몇 박스 옮기다 멈춰도 처음부터 다시 하지 않습니다.
 
+단, 받을 때마다 조각 주소가 바뀌는 사이트(서명된 URL)는 같은 영상인지 확신할 수 없어
+처음부터 다시 받습니다. 라이브 녹화도 이어받지 못합니다.
+
 ---
 
 ## 옵션
@@ -162,10 +202,29 @@ powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1
 | `--name` | 저장할 파일 이름 |
 | `--container` | 최종 컨테이너 (기본 `.mp4`) |
 
+### 오디오 / 자막 / 라이브
+
+| 옵션 | 설명 |
+|---|---|
+| `--audio` | `m4a` / `mp3`. 소리만 저장 |
+| `--subs` | `none`(기본) / `file`(.srt 저장) / `embed`(영상에 포함) |
+| `--sub-lang` | 받을 자막 언어, 쉼표로 구분 (기본 전부) |
+| `--record` | 라이브 녹화 시간. `30m`, `1h20m`, `01:30:00` (기본: 중지할 때까지) |
+
+### 로그인
+
+| 옵션 | 설명 |
+|---|---|
+| `--login` | 브라우저 창에서 직접 로그인해 세션을 저장 (받지는 않음) |
+| `--use-login` | 저장한 세션으로 받기 |
+| `--forget-login` | 저장한 세션 지우기 |
+| `--cookies` | Netscape 형식 `cookies.txt` 사용 |
+
 ### 동작
 
 | 옵션 | 설명 |
 |---|---|
+| `-i, --input-file` | 주소 목록 파일 (한 줄에 하나, `#` 은 주석) |
 | `-l, --list` | 탐지 결과만 보고 받지 않음 |
 | `-y, --yes` | 묻지 않고 진행 |
 | `--browser` | 정적 분석을 건너뛰고 바로 브라우저 사용 |
@@ -178,6 +237,7 @@ powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1
 | 옵션 | 기본값 | 설명 |
 |---|---|---|
 | `-c, --concurrency` | 8 | 동시 다운로드 수 |
+| `--limit-rate` | 없음 | 전체 속도 제한 (`2M`, `500K`, 초당) |
 | `--retries` | 4 | 실패 시 재시도 횟수 |
 | `--timeout` | 30 | 요청 제한시간(초) |
 | `--wait` | 8 | 브라우저 탐지 대기시간(초) |
@@ -187,6 +247,7 @@ powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1
 
 환경변수로도 지정할 수 있습니다: `VDL_OUTPUT_DIR`, `VDL_CONCURRENCY`, `VDL_TIMEOUT`,
 `VDL_RETRIES`, `VDL_BROWSER_WAIT`, `VDL_USER_AGENT`, `VDL_FFMPEG_PATH`.
+로그인 세션과 GUI 상태를 두는 폴더(`~/.vdl`)는 `VDL_HOME` 으로 바꿉니다.
 
 ---
 
@@ -201,10 +262,13 @@ DRM이 아니라 HLS 규격의 일부이므로 정상 처리합니다.
 
 ### 그 밖의 한계
 
-- **라이브 스트림**: 현재 시점까지만 받습니다. 계속 녹화하지는 않습니다.
+- **라이브 녹화는 HLS 만** 됩니다. DASH 라이브는 지금 목록에 있는 구간까지만 받습니다.
+- **라이브 녹화에는 자막이 들어가지 않습니다.**
+- **mp4 로 포장된 자막**(stpp, wvtt)과, 여러 구간(Period)으로 나뉜 DASH 의 자막은 받지 못합니다.
+- **mp4 같은 단일 파일**은 받은 그대로 저장하므로 저장 형식 설정이 적용되지 않습니다.
 - **재생 시간 표시**: HLS 마스터 플레이리스트만으로는 전체 길이를 알 수 없어
-  화질 목록 단계에서 "알 수 없음"으로 나옵니다. 선택 후 진행률에서 확인됩니다.
-- **로그인이 필요한 페이지**: 현재는 로그인 세션을 넘겨받는 기능이 없습니다.
+  화질 목록 단계에서 "알 수 없음"으로 나옵니다.
+- **로그인**: 자동화된 브라우저의 로그인을 막는 사이트가 있습니다. 그때는 `--cookies` 를 쓰세요.
 
 ---
 
@@ -240,7 +304,7 @@ vdl "주소" --headed --wait 20
 ## 개발
 
 ```bash
-# 테스트 (205개)
+# 테스트 (실제 Chromium 과 ffmpeg 을 쓰는 것 포함)
 .venv\Scripts\python.exe -m pytest tests/
 
 # 커버리지
@@ -259,20 +323,31 @@ src/vdl/
 ├─ ffmpeg_setup.py    ffmpeg 탐색
 ├─ progress.py        콘솔 출력과 진행률
 ├─ pipeline.py        전체 흐름 조립
+├─ transfer.py        VOD / 라이브 / 단일 파일 받기
+├─ subtitles.py       VTT, TTML -> SRT 변환
+├─ cookies.py         쿠키 전송 규칙, cookies.txt
+├─ ratelimit.py       전체 속도 제한
+├─ units.py           "30m", "2M" 같은 값 해석
+├─ paths.py           사용자 데이터 폴더
 ├─ cli.py             명령줄 인터페이스
 ├─ detect/
 │  ├─ patterns.py     미디어 URL/MIME 판별
 │  ├─ static_scan.py  정적 HTML 스캔
 │  ├─ browser_sniff.py Playwright 네트워크 감시
+│  ├─ browser_session.py 브라우저 실행, 로그인 세션
+│  ├─ playback.py     재생 버튼 누르기 (iframe 포함)
 │  └─ orchestrator.py 하이브리드 탐지 제어
 ├─ manifest/
 │  ├─ hls.py          m3u8 파싱
 │  ├─ dash.py         MPD 파싱
+│  ├─ dash_segments.py DASH 조각 목록 계산
 │  ├─ select.py       화질/오디오 선택
 │  └─ loader.py       세 종류를 하나의 인터페이스로
 ├─ download/
 │  ├─ segments.py     병렬 다운로더 + 이어받기
-│  ├─ direct.py       단일 파일 Range 다운로드
+│  ├─ direct.py       단일 파일 분할 다운로드
+│  ├─ live.py         HLS 라이브 녹화
+│  ├─ subtitle_files.py 자막 받아 저장
 │  ├─ decrypt.py      AES-128 복호화
 │  └─ mux.py          ffmpeg 병합
 └─ gui/
@@ -280,8 +355,10 @@ src/vdl/
    ├─ bridge.py       Tk 메인루프 <-> asyncio 스레드 연결
    ├─ reporter.py     Reporter 를 이벤트 발행으로 구현
    ├─ runner.py       작업 실행 + 화질 선택 대기
+   ├─ settings.py     설정값, 설정과 작업 목록 저장
    ├─ settings_dialog.py 설정 창
-   └─ app.py          메인 창
+   ├─ layout.py       메인 창 위젯 배치
+   └─ app.py          메인 창 제어
 
 tools/
 ├─ make_icon.py       바로가기 아이콘(.ico) 생성 — 외부 라이브러리 없이 직접 그림
@@ -289,7 +366,7 @@ tools/
 assets/vdl.ico        생성된 아이콘
 ```
 
-CLI 와 GUI 는 `pipeline.py` 의 `inspect()` / `run_download()` 두 함수를 공유합니다.
+CLI 와 GUI 는 `pipeline.py` 의 `inspect()` / `run_download()` 를 공유합니다.
 차이는 `Reporter` 구현뿐입니다 — CLI 는 콘솔에 찍고, GUI 는 이벤트를 큐에 넣습니다.
 
 ---

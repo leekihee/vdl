@@ -122,3 +122,17 @@ class TestDeduplication:
         </body></html>"""
         result = scan_html(html, PAGE)
         assert [s.url for s in result.sources] == ["https://cdn.a.com/vod/master.m3u8"]
+
+
+class TestRelativeInScript:
+    def test_relative_manifest_is_found_and_marked_weak(self):
+        html = '<html><script>player({file:"/hls/master.m3u8?t=1"})</script></html>'
+        result = scan_html(html, PAGE)
+        url = "https://site.example.com/hls/master.m3u8?t=1"
+        assert [s.url for s in result.sources] == [url]
+        assert result.weak == frozenset({url})
+
+    def test_bare_file_names_and_templates_are_ignored(self):
+        html = """<html><script>var a="sample.mp4", b="/v/${id}.m3u8", c=".mp4";
+        </script></html>"""
+        assert scan_html(html, PAGE).sources == ()

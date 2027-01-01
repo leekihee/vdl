@@ -25,6 +25,7 @@ class EventKind(str, Enum):
     STATE = "state"
     PROGRESS = "progress"
     LOG = "log"
+    SOURCES = "sources"
     VARIANTS = "variants"
     FINISHED = "finished"
     FAILED = "failed"

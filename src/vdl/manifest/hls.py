@@ -12,7 +12,7 @@ from urllib.parse import urljoin
 import m3u8
 
 from ..errors import DrmProtectedError, ManifestError
-from ..models import AudioTrack, EncryptionKey, Segment, Variant
+from ..models import AudioTrack, EncryptionKey, Segment, SubtitleTrack, Variant
 
 _BYTERANGE_RE = re.compile(r"^\s*(\d+)(?:@(\d+))?\s*$")
 
@@ -24,6 +24,8 @@ class MediaPlaylistResult:
     segments: tuple[Segment, ...]
     duration: float
     is_live: bool
+    target_duration: float = 0.0
+    from_start: bool = True  # 방송 시작부터 전부 담고 있는가
 
 
 def _require_m3u8(content: str) -> str:
@@ -151,24 +153,33 @@ def parse_master(
     return tuple(variants), tuple(audio_tracks)
 
 
-def parse_media_playlist(content: str, base_url: str) -> MediaPlaylistResult:
-    """미디어 플레이리스트에서 세그먼트 목록을 뽑는다.
-
-    EXT-X-MAP(초기화 세그먼트)이 있으면 index 0 으로 맨 앞에 넣는다.
-    """
-    text = _require_m3u8(content)
-    parsed = m3u8.loads(text)
-
-    if not parsed.segments:
-        raise ManifestError(
-            "플레이리스트에 세그먼트가 하나도 없습니다.",
-            hint="빈 플레이리스트이거나 아직 준비되지 않은 스트림일 수 있습니다.",
+def parse_subtitles(content: str, base_url: str) -> tuple[SubtitleTrack, ...]:
+    """마스터 플레이리스트에서 자막 트랙을 뽑는다."""
+    found: dict[str, SubtitleTrack] = {}
+    for media in m3u8.loads(_require_m3u8(content)).media:
+        if (media.type or "").upper() != "SUBTITLES" or not media.uri:
+            continue
+        url = urljoin(base_url, media.uri)
+        found.setdefault(
+            url,
+            SubtitleTrack(
+                url=url,
+                language=media.language,
+                name=media.name,
+                group_id=media.group_id,
+                is_default=(media.default or "").upper() == "YES",
+                is_playlist=True,
+            ),
         )
+    return tuple(found.values())
 
+
+def _collect_segments(parsed: m3u8.M3U8, base_url: str) -> tuple[Segment, ...]:
+    """초기화 조각을 필요한 자리에 끼워 넣으며 받을 순서대로 늘어놓는다."""
     segments: list[Segment] = []
     index = 0
     previous_end = 0
-    seen_init: set[str] = set()
+    current_init: tuple[str, str | None] | None = None
     # IV 가 생략된 AES-128 은 이 일련번호가 곧 IV 가 된다 (RFC 8216)
     sequence = int(parsed.media_sequence or 0)
 
@@ -176,17 +187,17 @@ def parse_media_playlist(content: str, base_url: str) -> MediaPlaylistResult:
         init = getattr(raw_segment, "init_section", None)
         if init is not None and init.uri:
             init_url = urljoin(base_url, init.uri)
-            if init_url not in seen_init:
-                seen_init.add(init_url)
+            init_range = getattr(init, "byterange", None)
+            # 광고가 끝나고 본편으로 돌아오면 같은 초기화 조각도 다시 필요하다
+            if (init_url, init_range) != current_init:
+                current_init = (init_url, init_range)
                 segments.append(
                     Segment(
                         index=index,
                         url=init_url,
                         duration=0.0,
                         key=None,
-                        byte_range=_parse_byterange(
-                            getattr(init, "byterange", None), 0
-                        ),
+                        byte_range=_parse_byterange(init_range, 0),
                         is_init=True,
                     )
                 )
@@ -211,10 +222,31 @@ def parse_media_playlist(content: str, base_url: str) -> MediaPlaylistResult:
         )
         index += 1
         sequence += 1
+    return tuple(segments)
 
+
+def parse_media_playlist(content: str, base_url: str) -> MediaPlaylistResult:
+    """미디어 플레이리스트에서 세그먼트 목록을 뽑는다.
+
+    EXT-X-MAP(초기화 세그먼트)이 있으면 index 0 으로 맨 앞에 넣는다.
+    """
+    text = _require_m3u8(content)
+    parsed = m3u8.loads(text)
+
+    if not parsed.segments:
+        raise ManifestError(
+            "플레이리스트에 세그먼트가 하나도 없습니다.",
+            hint="빈 플레이리스트이거나 아직 준비되지 않은 스트림일 수 있습니다.",
+        )
+
+    segments = _collect_segments(parsed, base_url)
     duration = sum(s.duration for s in segments)
+    playlist_type = (parsed.playlist_type or "").lower()
     return MediaPlaylistResult(
-        segments=tuple(segments),
+        segments=segments,
         duration=duration,
-        is_live=not parsed.is_endlist,
+        is_live=not parsed.is_endlist and playlist_type != "vod",
+        target_duration=float(parsed.target_duration or 0.0),
+        # 번호가 0/1 이면 앞쪽 조각이 아직 하나도 밀려나지 않은 것이다
+        from_start=playlist_type == "event" or int(parsed.media_sequence or 0) <= 1,
     )

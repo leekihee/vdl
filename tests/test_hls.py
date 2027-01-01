@@ -129,3 +129,22 @@ class TestParseMediaPlaylist:
     def test_empty_playlist_raises(self):
         with pytest.raises(ManifestError):
             parse_media_playlist("#EXTM3U\n#EXT-X-ENDLIST\n", BASE)
+
+
+class TestInitSectionChanges:
+    def test_init_is_repeated_when_returning_from_an_ad_break(self):
+        body = (
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n"
+            '#EXT-X-MAP:URI="a.mp4"\n#EXTINF:4,\na1.m4s\n'
+            '#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="ad.mp4"\n#EXTINF:4,\nad1.m4s\n'
+            '#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="a.mp4"\n#EXTINF:4,\na2.m4s\n'
+            "#EXT-X-ENDLIST\n"
+        )
+        names = [
+            s.url.rsplit("/", 1)[-1] for s in parse_media_playlist(body, BASE).segments
+        ]
+        assert names == ["a.mp4", "a1.m4s", "ad.mp4", "ad1.m4s", "a.mp4", "a2.m4s"]
+
+    def test_vod_type_without_endlist_is_not_live(self):
+        body = MEDIA_PLAYLIST_VOD.replace("#EXT-X-ENDLIST\n", "")
+        assert parse_media_playlist(body, BASE).is_live is False

@@ -7,6 +7,7 @@ Job 은 불변이며 바뀔 때마다 새 객체로 교체된다.
 from __future__ import annotations
 
 import itertools
+import re
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -14,6 +15,15 @@ from pathlib import Path
 from ..manifest.select import VariantRow
 
 _counter = itertools.count(1)
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+
+# 탐지가 끝난 뒤 사용자에게 화질을 묻는 작업의 quality 값
+ASK_QUALITY = "ask"
+
+
+def extract_urls(text: str) -> tuple[str, ...]:
+    """붙여넣은 글에서 주소만 순서대로 뽑는다. 중복은 한 번만."""
+    return tuple(dict.fromkeys(_URL_RE.findall(text)))
 
 
 class JobState(str, Enum):
@@ -23,6 +33,7 @@ class JobState(str, Enum):
     DETECTING = "detecting"
     CHOOSING = "choosing"
     DOWNLOADING = "downloading"
+    RECORDING = "recording"
     MUXING = "muxing"
     DONE = "done"
     FAILED = "failed"
@@ -35,6 +46,7 @@ class JobState(str, Enum):
             JobState.DETECTING: "탐지 중",
             JobState.CHOOSING: "화질 선택 필요",
             JobState.DOWNLOADING: "받는 중",
+            JobState.RECORDING: "녹화 중",
             JobState.MUXING: "병합 중",
             JobState.DONE: "완료",
             JobState.FAILED: "실패",
@@ -50,6 +62,7 @@ class JobState(str, Enum):
         return self in {
             JobState.DETECTING,
             JobState.DOWNLOADING,
+            JobState.RECORDING,
             JobState.MUXING,
         }
 
@@ -62,6 +75,7 @@ class Job:
     url: str
     quality: str = "best"
     language: str | None = None
+    audio_format: str | None = None
     state: JobState = JobState.QUEUED
     title: str | None = None
     message: str = ""
@@ -70,6 +84,8 @@ class Job:
     output_path: Path | None = None
     rows: tuple[VariantRow, ...] = ()
     chosen_index: int | None = None
+    sources: tuple[str, ...] = ()
+    source_index: int = 1
     log: tuple[str, ...] = field(default_factory=tuple)
 
     @property
@@ -80,9 +96,13 @@ class Job:
     def progress_text(self) -> str:
         if self.state is JobState.DONE:
             return "100%"
-        if not self.state.is_active:
+        if not self.state.is_active or self.state is JobState.RECORDING:
             return "-"
         return f"{self.progress * 100:.0f}%"
+
+    @property
+    def asks_quality(self) -> bool:
+        return self.quality == ASK_QUALITY
 
     @property
     def can_cancel(self) -> bool:
@@ -93,12 +113,23 @@ class Job:
         return self.state in {JobState.FAILED, JobState.CANCELLED}
 
 
-def new_job(url: str, quality: str = "best", language: str | None = None) -> Job:
+def new_job(
+    url: str,
+    quality: str = "best",
+    language: str | None = None,
+    audio_format: str | None = None,
+) -> Job:
     """새 작업을 만든다. id 는 실행 중 유일하다."""
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("주소가 비어 있습니다.")
-    return Job(id=f"job{next(_counter)}", url=cleaned, quality=quality, language=language)
+    return Job(
+        id=f"job{next(_counter)}",
+        url=cleaned,
+        quality=quality,
+        language=language,
+        audio_format=audio_format,
+    )
 
 
 class JobStore:
@@ -169,4 +200,16 @@ class JobStore:
         return None
 
     def has_active(self) -> bool:
-        return any(self._jobs[i].state.is_active for i in self._order)
+        return self.active_count() > 0
+
+    def active_count(self) -> int:
+        return sum(1 for job in self._jobs.values() if job.state.is_active)
+
+    def has_pending(self, url: str, audio_format: str | None) -> bool:
+        """같은 것을 아직 받는 중이거나 대기 중인지."""
+        return any(
+            job.url == url
+            and job.audio_format == audio_format
+            and not job.state.is_finished
+            for job in self._jobs.values()
+        )

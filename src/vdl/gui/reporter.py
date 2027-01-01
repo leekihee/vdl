@@ -6,19 +6,27 @@ CLI 의 Reporter 는 콘솔에 글자를 찍지만, 이쪽은 같은 호출을 �
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable, Sequence
 
 from ..detect.orchestrator import DetectionResult
+from ..download.live import LiveProgress
 from ..download.segments import DownloadProgress
 from ..manifest.loader import StreamInfo
 from ..manifest.select import VariantRow
-from ..progress import Reporter
+from ..progress import (
+    Reporter,
+    SpeedMeter,
+    describe_live,
+    format_eta,
+    format_speed,
+)
 from .bridge import AsyncBridge, EventKind
 from .jobs import JobState
 
-# 진행률 이벤트를 너무 자주 보내면 UI 큐가 넘친다. 이 간격 이상 변할 때만 보낸다.
-_PROGRESS_STEP = 0.005
+# 진행률 이벤트를 너무 자주 보내면 UI 큐가 넘친다. 최소 이 간격(초)을 둔다.
+_PROGRESS_INTERVAL = 0.25
 
 
 class GuiReporter(Reporter):
@@ -62,10 +70,12 @@ class GuiReporter(Reporter):
         self._log(f"{route}으로 소스 {len(detection.sources)}개를 찾았습니다.")
         for position, source in enumerate(detection.sources, start=1):
             self._log(f"  {position}. [{source.kind.label}] {source.url}")
-        if detection.title:
-            self._bridge.post(
-                self._job_id, EventKind.STATE, title=detection.title
-            )
+        self._bridge.post(
+            self._job_id,
+            EventKind.SOURCES,
+            labels=tuple(f"{s.kind.label}  {s.url}" for s in detection.sources),
+            title=detection.title,
+        )
 
     def show_variants(
         self, rows: Sequence[VariantRow], info: StreamInfo
@@ -88,31 +98,68 @@ class GuiReporter(Reporter):
     def _progress_pusher(
         self, state: JobState, label: str, use_bytes: bool = False
     ) -> Callable[[DownloadProgress], None]:
-        """진행률 콜백을 만든다. 변화가 작으면 이벤트를 건너뛴다."""
-        last = {"ratio": -1.0}
+        """진행률 콜백을 만든다. 너무 잦은 이벤트는 건너뛴다."""
+        meter = SpeedMeter()
+        last = {"time": 0.0}
 
         def update(progress: DownloadProgress) -> None:
             if use_bytes:
                 total = progress.total or 0
                 ratio = progress.downloaded_bytes / total if total else 0.0
-                detail = _format_bytes(progress.downloaded_bytes, total)
+                amount = _format_bytes(progress.downloaded_bytes, total)
             else:
                 ratio = progress.ratio
-                detail = f"{progress.completed}/{progress.total} 조각"
+                amount = f"{progress.completed}/{progress.total} 조각"
+            meter.add(progress.fresh_bytes, ratio)
 
-            if ratio - last["ratio"] < _PROGRESS_STEP and ratio < 1.0:
+            now = time.monotonic()
+            if now - last["time"] < _PROGRESS_INTERVAL and ratio < 1.0:
                 return
-            last["ratio"] = ratio
+            last["time"] = now
 
+            pieces = [
+                f"{label} {amount}",
+                format_speed(meter.bytes_per_second),
+                format_eta(meter.seconds_left) if ratio < 1.0 else "",
+            ]
             self._bridge.post(
                 self._job_id,
                 EventKind.PROGRESS,
                 state=state,
                 progress=ratio,
-                detail=f"{label} {detail}",
+                detail=" · ".join(p for p in pieces if p),
             )
 
         return update
+
+    def _announce_live(self, limit: float | None) -> None:
+        self._log("라이브 녹화를 시작합니다. '녹화 저장'을 누르면 멈추고 저장합니다.")
+
+    @asynccontextmanager
+    async def _live_display(self) -> AsyncIterator[Callable[[LiveProgress], None]]:
+        last = {"time": 0.0}
+
+        def update(state: LiveProgress) -> None:
+            now = time.monotonic()
+            if now - last["time"] < _PROGRESS_INTERVAL:
+                return
+            last["time"] = now
+            self._bridge.post(
+                self._job_id,
+                EventKind.PROGRESS,
+                state=JobState.RECORDING,
+                progress=0.0,
+                detail=describe_live(state),
+            )
+
+        self._bridge.post(
+            self._job_id,
+            EventKind.PROGRESS,
+            state=JobState.RECORDING,
+            progress=0.0,
+            detail="녹화 시작",
+        )
+        yield update
 
     @asynccontextmanager
     async def track_segments(

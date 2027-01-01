@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ..models import MediaKind
 
@@ -46,7 +46,6 @@ _SEGMENT_CONTENT_TYPES = frozenset(
 # 광고/추적으로 흔히 쓰이는 경로 조각
 _NOISE_MARKERS = (
     "/ads/",
-    "ads.",
     "/ad/",
     "advert",
     "doubleclick",
@@ -65,6 +64,34 @@ _MEDIA_URL_RE = re.compile(
     r"\.(?:m3u8|mpd|mp4|webm|m4v|mkv|flv|mov)\b"
     r"[^\s\"'<>\\)\]}]*",
     re.IGNORECASE,
+)
+
+# 호스트의 한 마디가 ads 로 끝날 때만 광고로 본다. 단순 포함 검사는
+# uploads.example.com 이나 downloads.example.com 까지 걸러낸다.
+_AD_HOST_RE = re.compile(r"(?:^|[.-])ads\d*\.", re.IGNORECASE)
+
+# 따옴표 안의 상대 주소. 파일 이름만 있거나 템플릿 변수가 섞이면 제외한다.
+_RELATIVE_RE = re.compile(
+    r"[\"'](\.{0,2}/(?!/)[^\s\"'<>\\${}]*?\w\.(?:m3u8|mpd|mp4|webm|m4v)"
+    r"(?:\?[^\s\"'<>\\${}]*)?)[\"']",
+    re.IGNORECASE,
+)
+
+# 다른 주소의 파라미터로 들어간 퍼센트 인코딩 주소
+_QUOTED_URL_RE = re.compile(r"https?%3A%2F%2F[^\s\"'<>&]+", re.IGNORECASE)
+
+_ESCAPES = (
+    ("\\/", "/"),
+    ("\\u002F", "/"),
+    ("\\u002f", "/"),
+    ("\\x2F", "/"),
+    ("\\x2f", "/"),
+    ("\\u0026", "&"),
+    # html.unescape 는 세미콜론 없는 '&region=' 까지 '®ion=' 으로 바꾸므로 쓰지 않는다
+    ("&amp;", "&"),
+    ("&quot;", '"'),
+    ("&#47;", "/"),
+    ("&#x2F;", "/"),
 )
 
 _TRAILING_PUNCT = ".,;:!"
@@ -112,13 +139,16 @@ def classify_content_type(content_type: str | None) -> MediaKind | None:
 def find_media_urls(text: str) -> list[str]:
     """임의의 텍스트(HTML/JS/JSON)에서 미디어 URL 을 찾아낸다.
 
-    JSON 안에 흔한 이스케이프(\\/)를 먼저 풀고 찾는다. 등장 순서를 지키며
-    중복은 제거한다.
+    JS/HTML/퍼센트 인코딩을 먼저 풀고 찾는다. 등장 순서를 지키며 중복은
+    제거한다.
     """
     if not text:
         return []
 
-    unescaped = text.replace("\\/", "/")
+    # 퍼센트 인코딩된 것을 먼저 떼어낸다. 남겨두면 바깥 주소와 섞인다.
+    plain = decode_text(text)
+    nested = "\n".join(unquote(m) for m in _QUOTED_URL_RE.findall(plain))
+    unescaped = f"{_QUOTED_URL_RE.sub(' ', plain)}\n{nested}"
     found: list[str] = []
     seen: set[str] = set()
 
@@ -131,7 +161,35 @@ def find_media_urls(text: str) -> list[str]:
     return found
 
 
+def decode_text(text: str) -> str:
+    """JS 이스케이프와 HTML 엔티티를 푼다."""
+    for escaped, plain in _ESCAPES:
+        text = text.replace(escaped, plain)
+    return text
+
+
+def find_relative_media_urls(text: str) -> list[str]:
+    """스크립트 문자열에 든 상대 미디어 경로를 찾는다.
+
+    절대 주소보다 오탐이 많으므로 호출하는 쪽에서 실제로 열리는지
+    확인해야 한다.
+    """
+    return list(dict.fromkeys(_RELATIVE_RE.findall(decode_text(text or ""))))
+
+
+def sniff_manifest(body: bytes) -> MediaKind | None:
+    """본문 앞부분만 보고 매니페스트인지 판정한다. 확장자가 없을 때 쓴다."""
+    head = body[:1024].lstrip(b"\xef\xbb\xbf \t\r\n")
+    if head.startswith(b"#EXTM3U"):
+        return MediaKind.HLS
+    if head.startswith(b"<") and b"<MPD" in head:
+        return MediaKind.DASH
+    return None
+
+
 def is_likely_noise(url: str) -> bool:
     """광고·추적용 미디어로 보이면 True."""
     lowered = url.lower()
+    if _AD_HOST_RE.search(urlparse(lowered).hostname or ""):
+        return True
     return any(marker in lowered for marker in _NOISE_MARKERS)

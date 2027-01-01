@@ -22,6 +22,7 @@ _LIMITS = {
     "timeout": (1.0, 600.0),
     "retries": (0, 20),
     "browser_wait": (0.0, 120.0),
+    "max_rate": (10_000.0, 10_000_000_000.0),
 }
 
 
@@ -71,6 +72,9 @@ class Config:
     keep_temp: bool = False
     ffmpeg_path: str | None = None
     verify_tls: bool = True
+    max_rate: float | None = None  # 전체 속도 제한 (바이트/초)
+    cookies_file: str | None = None
+    use_profile: bool = False  # vdl --login 으로 저장한 로그인 세션 사용
 
     @classmethod
     def create(
@@ -86,6 +90,9 @@ class Config:
         keep_temp: bool = False,
         ffmpeg_path: str | None = None,
         verify_tls: bool = True,
+        max_rate: float | None = None,
+        cookies_file: str | None = None,
+        use_profile: bool = False,
     ) -> "Config":
         """CLI 인자 > 환경변수 > 기본값 순으로 설정을 만들고 검증한다."""
         resolved_out = Path(
@@ -97,9 +104,7 @@ class Config:
         cfg = cls(
             output_dir=resolved_out,
             concurrency=(
-                concurrency
-                if concurrency is not None
-                else _env_int("VDL_CONCURRENCY", 8)
+                _env_int("VDL_CONCURRENCY", 8) if concurrency is None else concurrency
             ),
             timeout=(timeout if timeout is not None else _env_float("VDL_TIMEOUT", 30.0)),
             retries=(retries if retries is not None else _env_int("VDL_RETRIES", 4)),
@@ -115,6 +120,9 @@ class Config:
             keep_temp=keep_temp,
             ffmpeg_path=ffmpeg_path or os.environ.get("VDL_FFMPEG_PATH"),
             verify_tls=verify_tls,
+            max_rate=max_rate,
+            cookies_file=cookies_file,
+            use_profile=use_profile,
         )
         cfg.validate()
         return cfg
@@ -125,6 +133,10 @@ class Config:
         _check_range("timeout", self.timeout)
         _check_range("retries", self.retries)
         _check_range("browser_wait", self.browser_wait)
+        if self.max_rate is not None:
+            _check_range("max_rate", self.max_rate)
+        if self.cookies_file and not Path(self.cookies_file).is_file():
+            raise ConfigError(f"쿠키 파일이 없습니다: {self.cookies_file}")
 
         if not self.user_agent.strip():
             raise ConfigError("user_agent 가 비어 있습니다.")

@@ -7,6 +7,8 @@ CLI 가 화면에 무엇을 어떻게 보여줄지는 전부 여기 모아둔다
 
 from __future__ import annotations
 
+import time
+from collections import deque
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable, Sequence
 
@@ -24,9 +26,15 @@ from rich.progress import (
 from rich.table import Table
 
 from .detect.orchestrator import DetectionResult
+from .download.live import LiveProgress
 from .download.segments import DownloadProgress
 from .manifest.loader import StreamInfo
 from .manifest.select import VariantRow
+
+
+_MB = 1024 * 1024
+_SPEED_WINDOW = 8.0
+_MIN_SPEED_SPAN = 0.5
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -42,12 +50,73 @@ def _format_duration(seconds: float | None) -> str:
     return f"{secs}초"
 
 
+def format_speed(rate: float | None) -> str:
+    if not rate:
+        return ""
+    if rate >= _MB:
+        return f"{rate / _MB:,.1f} MB/s"
+    return f"{rate / 1024:,.0f} KB/s"
+
+
+def format_eta(seconds: float | None) -> str:
+    if seconds is None:
+        return ""
+    minutes, secs = divmod(int(seconds) + 1, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}시간 {minutes}분 남음"
+    return f"{minutes}분 {secs}초 남음" if minutes else f"{secs}초 남음"
+
+
+def describe_live(state: LiveProgress) -> str:
+    text = f"{_format_duration(state.seconds)} / {state.downloaded_bytes / _MB:,.1f} MB"
+    return f"{text} (놓친 조각 {state.missed}개)" if state.missed else text
+
+
+class SpeedMeter:
+    """최근 몇 초의 기록으로 속도와 남은 시간을 잰다."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._samples: deque[tuple[float, int, float]] = deque()
+
+    def add(self, fresh_bytes: int, ratio: float) -> None:
+        """이번 실행에서 받은 누적 바이트와 전체 진행률을 기록한다."""
+        now = self._clock()
+        if fresh_bytes <= 0:
+            # 이어받기로 건너뛴 몫이 속도로 잡히지 않게 한다
+            self._samples.clear()
+        self._samples.append((now, fresh_bytes, ratio))
+        while now - self._samples[0][0] > _SPEED_WINDOW and len(self._samples) > 2:
+            self._samples.popleft()
+
+    def _rate(self, column: int) -> float | None:
+        if len(self._samples) < 2:
+            return None
+        first, last = self._samples[0], self._samples[-1]
+        elapsed = last[0] - first[0]
+        if elapsed < _MIN_SPEED_SPAN:
+            return None
+        gained = last[column] - first[column]
+        return gained / elapsed if gained > 0 else None
+
+    @property
+    def bytes_per_second(self) -> float | None:
+        return self._rate(1)
+
+    @property
+    def seconds_left(self) -> float | None:
+        rate = self._rate(2)
+        return (1.0 - self._samples[-1][2]) / rate if rate else None
+
+
 class Reporter:
     """콘솔에 상황을 보여준다."""
 
     def __init__(self, console: Console | None = None, quiet: bool = False) -> None:
         self.console = console or Console()
         self.quiet = quiet
+        self.is_recording = False  # 라이브 녹화 중이면 True
 
     def info(self, message: str) -> None:
         if not self.quiet:
@@ -106,7 +175,10 @@ class Reporter:
             )
             self.info(f"오디오 트랙: {len(info.audio_tracks)}개 ({languages})")
         if info.is_live:
-            self.warn("라이브 스트림입니다. 현재 시점까지만 받습니다.")
+            self.info("라이브 스트림입니다.")
+        if info.subtitles:
+            names = ", ".join(t.label for t in info.subtitles)
+            self.info(f"자막: {len(info.subtitles)}개 ({names})")
 
     @asynccontextmanager
     async def track_segments(
@@ -123,14 +195,21 @@ class Reporter:
             BarColumn(),
             TaskProgressColumn(),
             TextColumn("{task.completed}/{task.total} 조각"),
+            TextColumn("{task.fields[speed]}"),
             TimeRemainingColumn(),
             console=self.console,
         )
         with progress:
-            task = progress.add_task(label, total=total)
+            task = progress.add_task(label, total=total, speed="")
+            meter = SpeedMeter()
 
             def update(state: DownloadProgress) -> None:
-                progress.update(task, completed=state.completed)
+                meter.add(state.fresh_bytes, state.ratio)
+                progress.update(
+                    task,
+                    completed=state.completed,
+                    speed=format_speed(meter.bytes_per_second),
+                )
 
             yield update
 
@@ -161,6 +240,42 @@ class Reporter:
                     completed=state.downloaded_bytes,
                     total=state.total or None,
                 )
+
+            yield update
+
+    @asynccontextmanager
+    async def track_live(
+        self, limit: float | None
+    ) -> AsyncIterator[Callable[[LiveProgress], None]]:
+        """라이브 녹화 상황을 띄운다."""
+        self._announce_live(limit)
+        self.is_recording = True
+        try:
+            async with self._live_display() as update:
+                yield update
+        finally:
+            self.is_recording = False
+
+    def _announce_live(self, limit: float | None) -> None:
+        until = f"{_format_duration(limit)} 동안" if limit else "Ctrl+C 를 누를 때까지"
+        self.info(f"라이브 녹화를 시작합니다. {until} 받습니다.")
+
+    @asynccontextmanager
+    async def _live_display(self) -> AsyncIterator[Callable[[LiveProgress], None]]:
+        if self.quiet:
+            yield lambda _: None
+            return
+
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[bold red]녹화 중[/bold red] {task.description}"),
+            console=self.console,
+        )
+        with progress:
+            task = progress.add_task("", total=None)
+
+            def update(state: LiveProgress) -> None:
+                progress.update(task, description=describe_live(state))
 
             yield update
 

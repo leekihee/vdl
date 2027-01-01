@@ -123,3 +123,34 @@ class TestIsLikelyNoise:
 
     def test_normal_url_not_flagged(self):
         assert is_likely_noise("https://cdn.a.com/vod/lecture03/master.m3u8") is False
+
+
+class TestNoiseHostBoundary:
+    @pytest.mark.parametrize("host", ["uploads", "downloads", "leads"])
+    def test_words_ending_in_ads_are_not_ads(self, host):
+        assert is_likely_noise(f"https://{host}.site.com/movie.mp4") is False
+
+    @pytest.mark.parametrize("host", ["ads", "video-ads", "cdn.ads2"])
+    def test_real_ad_hosts_still_match(self, host):
+        assert is_likely_noise(f"https://{host}.site.com/movie.mp4") is True
+
+
+class TestEncodedUrls:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            r'{"u":"https:\u002F\u002Fcdn.x.com\u002Fa.m3u8"}',
+            r'{"u":"https:\x2F\x2Fcdn.x.com\x2Fa.m3u8"}',
+            '<a href="/p?src=https%3A%2F%2Fcdn.x.com%2Fa.m3u8&k=1">',
+        ],
+    )
+    def test_escaped_forms_are_decoded(self, text):
+        assert find_media_urls(text) == ["https://cdn.x.com/a.m3u8"]
+
+    def test_html_entity_in_query_is_decoded(self):
+        text = 'var u="https://cdn.x.com/a.m3u8?a=1&amp;b=2"'
+        assert find_media_urls(text) == ["https://cdn.x.com/a.m3u8?a=1&b=2"]
+
+    def test_entity_like_parameter_names_survive(self):
+        url = "https://cdn.x.com/a.m3u8?a=1&region=kr&copy=2"
+        assert find_media_urls(f'var u="{url}"') == [url]

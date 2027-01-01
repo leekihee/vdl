@@ -39,6 +39,17 @@ def _sorted_desc(variants: Sequence[Variant]) -> list[Variant]:
     return sorted(variants, key=lambda v: v.sort_key, reverse=True)
 
 
+_VIDEO_CODECS = ("avc", "hvc", "hev", "vp8", "vp9", "vp09", "av01", "dvh", "mp4v")
+
+
+def is_audio_only(variant: Variant) -> bool:
+    """코덱 목록에 영상 코덱이 없으면 소리만 든 선택지다."""
+    if variant.height or not variant.codecs:
+        return False
+    codecs = [c.strip().lower() for c in variant.codecs.split(",")]
+    return not any(c.startswith(_VIDEO_CODECS) for c in codecs)
+
+
 def select_variant(variants: Sequence[Variant], spec: str | None = None) -> Variant:
     """spec 에 맞는 화질 하나를 고른다.
 

@@ -2,11 +2,12 @@
 
   탐지 -> 매니페스트 분석 -> 화질 선택 -> 세그먼트 확정 -> 다운로드 -> 병합
 
-CLI 든 GUI 든 이 두 함수만 부르면 된다.
+CLI 든 GUI 든 inspect() 와 run_download() 만 부르면 된다.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -15,16 +16,29 @@ import httpx
 
 from .config import Config
 from .detect.orchestrator import DetectionResult, detect
-from .download.direct import download_direct
-from .download.mux import mux
-from .download.segments import cleanup, download_segments, work_dir_for
-from .errors import VariantSelectionError
+from .download.mux import MediaFiles, SubtitleFile, extract_audio, mux
+from .download.segments import cleanup
+from .download.subtitle_files import save_subtitles, select_subtitles
+from .errors import ConfigError, VariantSelectionError
 from .ffmpeg_setup import find_ffmpeg
-from .manifest.loader import StreamInfo, probe, resolve_segments
-from .manifest.select import VariantRow, describe_variants, select_audio_track, select_variant
-from .models import AudioTrack, MediaKind, MediaSource, Variant
+from .manifest.loader import StreamInfo, probe
+from .manifest.select import (
+    VariantRow,
+    describe_variants,
+    is_audio_only,
+    select_audio_track,
+    select_variant,
+)
+from .models import AudioTrack, MediaKind, MediaSource, SubtitleTrack, Variant
 from .naming import safe_filename, unique_path
 from .progress import Reporter
+from .transfer import Transfer, fetch_media, fetch_whole_file
+
+AUDIO_FORMATS = (".m4a", ".mp3")
+SUBTITLE_MODES = ("none", "file", "embed")
+_KNOWN_SUFFIXES = frozenset(
+    {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".avi", ".ts", *AUDIO_FORMATS}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +54,18 @@ class DownloadRequest:
     skip_browser: bool = False
     source_index: int | None = None
     variant_index: int | None = None
+    audio_format: str | None = None  # ".m4a" / ".mp3" 면 소리만 저장
+    subtitles: str = "none"
+    subtitle_languages: tuple[str, ...] = ()
+    live_seconds: float | None = None  # None 이면 끝나거나 중지할 때까지
+
+    def __post_init__(self) -> None:
+        if self.audio_format is not None and self.audio_format not in AUDIO_FORMATS:
+            raise ConfigError(f"지원하지 않는 오디오 형식입니다: {self.audio_format}")
+        if self.subtitles not in SUBTITLE_MODES:
+            raise ConfigError(f"지원하지 않는 자막 방식입니다: {self.subtitles}")
+        if self.live_seconds is not None and self.live_seconds <= 0:
+            raise ConfigError("녹화 시간은 0보다 커야 합니다.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +95,20 @@ async def inspect(
     )
     reporter.show_sources(detection)
 
-    source = _pick_source(detection, request.source_index)
+    return await inspect_source(
+        detection, request.source_index, client, config, reporter
+    )
+
+
+async def inspect_source(
+    detection: DetectionResult,
+    source_index: int | None,
+    client: httpx.AsyncClient,
+    config: Config,
+    reporter: Reporter,
+) -> Inspection:
+    """이미 탐지한 소스 중 하나의 매니페스트를 읽는다."""
+    source = _pick_source(detection, source_index)
     reporter.step(f"매니페스트 분석 중: {source.kind.label}")
     info = await probe(source, client, config)
 
@@ -101,25 +140,52 @@ def _pick_variant(inspection: Inspection, request: DownloadRequest) -> Variant:
                 f"(1 ~ {len(rows)})."
             )
         return rows[request.variant_index - 1].variant
+    if not inspection.info.variants and inspection.info.audio_tracks:
+        raise VariantSelectionError(
+            "이 스트림에는 영상이 없고 소리만 있습니다.",
+            hint="오디오만 저장(--audio m4a)으로 받아보세요.",
+        )
     return select_variant(inspection.info.variants, request.quality)
+
+
+def _pick_tracks(
+    inspection: Inspection, request: DownloadRequest
+) -> tuple[Variant | None, AudioTrack | None]:
+    """받을 영상과 음성을 고른다. 오디오만 받을 때는 영상을 되도록 피한다."""
+    info = inspection.info
+    if request.audio_format:
+        track = select_audio_track(info.audio_tracks, None, request.language)
+        if track is not None:
+            return None, track
+        sound_only = [v for v in info.variants if is_audio_only(v)]
+        if sound_only and request.variant_index is None:
+            return max(sound_only, key=lambda v: v.bandwidth or 0), None
+
+    variant = _pick_variant(inspection, request)
+    return variant, select_audio_track(info.audio_tracks, variant, request.language)
 
 
 def _output_path(
     inspection: Inspection, request: DownloadRequest, config: Config
 ) -> Path:
     """최종 저장 경로를 정한다."""
+    source = inspection.source
+    extension = request.container
+    if request.audio_format:
+        extension = request.audio_format
+    elif source.kind is MediaKind.DIRECT:
+        # 단일 파일은 원본 확장자를 살린다
+        extension = Path(urlparse(source.url).path).suffix or request.container
+
     if request.output_name:
-        stem = Path(request.output_name).stem
-        suffix = Path(request.output_name).suffix or request.container
-        name = safe_filename(stem, inspection.source.url, suffix)
+        given = Path(request.output_name)
+        stem = given.stem if given.suffix.lower() in _KNOWN_SUFFIXES else given.name
+        if given.suffix.lower() in _KNOWN_SUFFIXES and not request.audio_format:
+            extension = given.suffix
+        name = safe_filename(stem, source.url, extension)
     else:
-        extension = request.container
-        if inspection.source.kind is MediaKind.DIRECT:
-            # 단일 파일은 원본 확장자를 살린다
-            url_suffix = Path(urlparse(inspection.source.url).path).suffix
-            extension = url_suffix or request.container
-        title = inspection.detection.title or inspection.source.title_hint
-        name = safe_filename(title, inspection.source.url, extension)
+        title = inspection.detection.title or source.title_hint
+        name = safe_filename(title, source.url, extension)
 
     return unique_path(config.ensure_output_dir() / name)
 
@@ -130,107 +196,109 @@ async def run_download(
     client: httpx.AsyncClient,
     config: Config,
     reporter: Reporter,
+    stop: asyncio.Event | None = None,
 ) -> Path:
-    """선택된 화질을 실제로 내려받아 최종 파일로 만든다."""
-    variant = _pick_variant(inspection, request)
-    audio_track = select_audio_track(
-        inspection.info.audio_tracks, variant, request.language
-    )
+    """선택된 화질을 실제로 내려받아 최종 파일로 만든다.
+
+    stop 을 설정하면 라이브 녹화를 멈추고 그때까지 받은 것을 저장한다.
+    """
+    variant, audio_track = _pick_tracks(inspection, request)
     output_path = _output_path(inspection, request, config)
-
-    reporter.step(
-        f"화질 선택: {variant.resolution_label}"
-        + (f" / 오디오: {audio_track.language or audio_track.name}" if audio_track else "")
+    job = Transfer(
+        client=client,
+        config=config,
+        reporter=reporter,
+        context=inspection.source.context,
+        output_path=output_path,
+        stop=stop or asyncio.Event(),
+        live_seconds=request.live_seconds,
     )
+    reporter.step(_describe_choice(variant, audio_track))
 
-    if inspection.source.kind is MediaKind.DIRECT and audio_track is None:
-        return await _download_single_file(
-            inspection, variant, output_path, client, config, reporter
-        )
+    tracks = () if request.audio_format else _wanted_subtitles(inspection, request)
+    if (
+        inspection.source.kind is MediaKind.DIRECT
+        and not request.audio_format
+        and not (tracks and request.subtitles == "embed")
+    ):
+        # 가공할 것이 없으면 받은 그대로가 완성본이다
+        url = variant.url if variant else inspection.source.url
+        size = inspection.source.content_length or 0
+        final = await fetch_whole_file(url, output_path.name, output_path, job, size)
+        await _save_subtitles(tracks, final.parent, final.stem, job)
+        return final
 
-    return await _download_and_mux(
-        inspection, variant, audio_track, output_path, client, config, reporter
-    )
-
-
-async def _download_single_file(
-    inspection: Inspection,
-    variant: Variant,
-    output_path: Path,
-    client: httpx.AsyncClient,
-    config: Config,
-    reporter: Reporter,
-) -> Path:
-    """단일 파일은 그대로 받으면 끝이다. 병합이 필요 없다."""
-    total = inspection.source.content_length or 0
-    async with reporter.track_direct(output_path.name, total) as update:
-        await download_direct(
-            variant.url,
-            client=client,
-            config=config,
-            output_path=output_path,
-            context=inspection.source.context,
-            on_progress=update,
-        )
-    return output_path
-
-
-async def _download_and_mux(
-    inspection: Inspection,
-    variant: Variant,
-    audio_track: AudioTrack | None,
-    output_path: Path,
-    client: httpx.AsyncClient,
-    config: Config,
-    reporter: Reporter,
-) -> Path:
-    """세그먼트를 받아 ffmpeg 으로 합친다."""
     ffmpeg = find_ffmpeg(config.ffmpeg_path)
+    media = await fetch_media(inspection.info, variant, audio_track, job)
+    final = await _finish(request, tracks, media, ffmpeg, job)
 
-    resolved = await resolve_segments(
-        inspection.info, variant, audio_track, client, config
+    if config.keep_temp:
+        reporter.info(f"임시 폴더를 남겨둡니다: {media.work_dir}")
+    else:
+        cleanup(media.work_dir)
+    return final
+
+
+def _describe_choice(variant: Variant | None, audio_track: AudioTrack | None) -> str:
+    parts = []
+    if variant is not None:
+        parts.append(f"화질 선택: {variant.resolution_label}")
+    if audio_track is not None:
+        parts.append(f"오디오: {audio_track.language or audio_track.name or '기본'}")
+    return " / ".join(parts)
+
+
+def _wanted_subtitles(
+    inspection: Inspection, request: DownloadRequest
+) -> tuple[SubtitleTrack, ...]:
+    if request.subtitles == "none":
+        return ()
+    available = {
+        t.url: t for t in (*inspection.info.subtitles, *inspection.detection.subtitles)
+    }
+    return select_subtitles(tuple(available.values()), request.subtitle_languages)
+
+
+async def _save_subtitles(
+    tracks: tuple[SubtitleTrack, ...], folder: Path, stem: str, job: Transfer
+) -> tuple[SubtitleFile, ...]:
+    if not tracks:
+        return ()
+    return await save_subtitles(
+        tracks,
+        folder,
+        stem,
+        client=job.client,
+        config=job.config,
+        context=job.context,
+        reporter=job.reporter,
     )
 
-    video_dir = work_dir_for(resolved.video, output_path)
-    async with reporter.track_segments("영상", len(resolved.video)) as update:
-        video_file = await download_segments(
-            resolved.video,
-            client=client,
-            config=config,
-            work_dir=video_dir,
-            context=inspection.source.context,
-            on_progress=update,
-        )
 
-    audio_file = None
-    audio_dir = None
-    if resolved.audio:
-        audio_dir = work_dir_for(resolved.audio, output_path)
-        async with reporter.track_segments("오디오", len(resolved.audio)) as update:
-            audio_file = await download_segments(
-                resolved.audio,
-                client=client,
-                config=config,
-                work_dir=audio_dir,
-                context=inspection.source.context,
-                on_progress=update,
+async def _finish(
+    request: DownloadRequest,
+    tracks: tuple[SubtitleTrack, ...],
+    media: MediaFiles,
+    ffmpeg: str,
+    job: Transfer,
+) -> Path:
+    """받아온 재료를 최종 파일로 만든다."""
+    if media.is_live:
+        # 라이브 자막은 녹화 시작 시점과 맞출 수 없다
+        tracks = ()
+    embedded: tuple[SubtitleFile, ...] = ()
+    if request.subtitles == "embed":
+        embedded = await _save_subtitles(tracks, media.work_dir, "subtitle", job)
+
+    async with job.reporter.track_mux() as update:
+        if request.audio_format:
+            return await extract_audio(
+                media, job.output_path, ffmpeg=ffmpeg, on_progress=update
             )
-
-    async with reporter.track_mux() as update:
-        await mux(
-            ffmpeg=ffmpeg,
-            video_path=video_file,
-            audio_path=audio_file,
-            output_path=output_path,
-            total_duration=resolved.duration or inspection.info.duration,
-            on_progress=update,
+        final = await mux(
+            media, job.output_path, ffmpeg=ffmpeg, subtitles=embedded, on_progress=update
         )
 
-    if not config.keep_temp:
-        cleanup(video_dir)
-        if audio_dir:
-            cleanup(audio_dir)
-    else:
-        reporter.info(f"임시 폴더를 남겨둡니다: {video_dir}")
-
-    return output_path
+    if request.subtitles == "file":
+        await _save_subtitles(tracks, final.parent, final.stem, job)
+    return final

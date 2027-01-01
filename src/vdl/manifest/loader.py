@@ -18,9 +18,22 @@ import httpx
 from ..config import Config
 from ..errors import ManifestError, VariantSelectionError
 from ..http_client import build_headers, request_text
-from ..models import AudioTrack, MediaKind, MediaSource, Segment, Variant
+from ..models import (
+    AudioTrack,
+    MediaKind,
+    MediaSource,
+    Segment,
+    SubtitleTrack,
+    Variant,
+)
 from .dash import DashParseResult, parse_mpd
-from .hls import is_master_playlist, parse_master, parse_media_playlist
+from .hls import (
+    MediaPlaylistResult,
+    is_master_playlist,
+    parse_master,
+    parse_media_playlist,
+    parse_subtitles,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +47,7 @@ class StreamInfo:
     is_live: bool = False
     dash: DashParseResult | None = None
     hls_segments: tuple[Segment, ...] | None = None
+    subtitles: tuple[SubtitleTrack, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +57,7 @@ class ResolvedSegments:
     video: tuple[Segment, ...]
     audio: tuple[Segment, ...] = ()
     duration: float | None = None
+    is_live: bool = False
 
 
 async def probe(
@@ -69,6 +84,7 @@ async def _probe_hls(
             source=source,
             variants=variants,
             audio_tracks=audio_tracks,
+            subtitles=parse_subtitles(content, source.url),
         )
 
     # 마스터 없이 미디어 플레이리스트가 바로 온 경우 — 화질 선택지가 하나다
@@ -102,6 +118,7 @@ async def _probe_dash(
         duration=parsed.duration,
         is_live=parsed.is_live,
         dash=parsed,
+        subtitles=parsed.subtitles,
     )
 
 
@@ -115,7 +132,8 @@ async def _probe_direct(
     if size is None:
         try:
             response = await client.head(
-                source.url, headers=build_headers(config, source.context)
+                source.url,
+                headers=build_headers(config, source.context, url=source.url),
             )
             if response.status_code < 400:
                 raw = response.headers.get("content-length")
@@ -133,81 +151,78 @@ async def _probe_direct(
 
 async def resolve_segments(
     info: StreamInfo,
-    variant: Variant,
+    variant: Variant | None,
     audio_track: AudioTrack | None,
     client: httpx.AsyncClient,
     config: Config,
 ) -> ResolvedSegments:
-    """선택된 화질/오디오에 대응하는 세그먼트 목록을 확정한다."""
-    kind = info.source.kind
+    """선택된 화질/오디오에 대응하는 세그먼트 목록을 확정한다.
 
-    if kind is MediaKind.DIRECT:
-        return ResolvedSegments(
-            video=(Segment(index=0, url=variant.url, duration=0.0),)
-        )
-
-    if kind is MediaKind.DASH:
+    variant 가 None 이면 오디오만 받는다. 직접 파일은 여기로 오지 않는다.
+    """
+    if info.source.kind is MediaKind.DASH:
         return _resolve_dash(info, variant, audio_track)
 
     return await _resolve_hls(info, variant, audio_track, client, config)
 
 
 def _resolve_dash(
-    info: StreamInfo, variant: Variant, audio_track: AudioTrack | None
+    info: StreamInfo, variant: Variant | None, audio_track: AudioTrack | None
 ) -> ResolvedSegments:
     if info.dash is None:
         raise ManifestError("DASH 파싱 결과가 없습니다.")
 
-    video_stream = next(
-        (s for s in info.dash.video if s.variant and s.variant.url == variant.url),
-        None,
-    )
-    if video_stream is None:
-        raise VariantSelectionError("선택한 화질에 해당하는 DASH 스트림이 없습니다.")
+    video: tuple[Segment, ...] = ()
+    if variant is not None:
+        video_stream = next(
+            (s for s in info.dash.video if s.variant and s.variant.url == variant.url),
+            None,
+        )
+        if video_stream is None:
+            raise VariantSelectionError("선택한 화질에 해당하는 DASH 스트림이 없습니다.")
+        video = video_stream.segments
 
-    audio_segments: tuple[Segment, ...] = ()
+    audio: tuple[Segment, ...] = ()
     if audio_track is not None:
         audio_stream = next(
             (s for s in info.dash.audio if s.audio and s.audio.url == audio_track.url),
             None,
         )
         if audio_stream is not None:
-            audio_segments = audio_stream.segments
+            audio = audio_stream.segments
 
-    return ResolvedSegments(
-        video=video_stream.segments,
-        audio=audio_segments,
-        duration=info.dash.duration,
-    )
+    return ResolvedSegments(video=video, audio=audio, duration=info.dash.duration)
 
 
 async def _resolve_hls(
     info: StreamInfo,
-    variant: Variant,
+    variant: Variant | None,
     audio_track: AudioTrack | None,
     client: httpx.AsyncClient,
     config: Config,
 ) -> ResolvedSegments:
-    context = info.source.context
-
-    if info.hls_segments is not None and variant.url == info.source.url:
-        video_segments = info.hls_segments
-        duration = info.duration
-    else:
+    async def _load(url: str) -> MediaPlaylistResult:
         content = await request_text(
-            client, variant.url, config=config, context=context
+            client, url, config=config, context=info.source.context
         )
-        result = parse_media_playlist(content, variant.url)
-        video_segments = result.segments
-        duration = result.duration
+        return parse_media_playlist(content, url)
 
-    audio_segments: tuple[Segment, ...] = ()
+    video: tuple[Segment, ...] = ()
+    audio: tuple[Segment, ...] = ()
+    duration, is_live = info.duration, info.is_live
+
+    if variant is not None:
+        if info.hls_segments is not None and variant.url == info.source.url:
+            video = info.hls_segments
+        else:
+            result = await _load(variant.url)
+            video, duration = result.segments, result.duration
+            is_live = result.is_live
+
     if audio_track is not None:
-        audio_content = await request_text(
-            client, audio_track.url, config=config, context=context
-        )
-        audio_segments = parse_media_playlist(audio_content, audio_track.url).segments
+        result = await _load(audio_track.url)
+        audio = result.segments
+        duration = duration or result.duration
+        is_live = is_live or result.is_live
 
-    return ResolvedSegments(
-        video=video_segments, audio=audio_segments, duration=duration
-    )
+    return ResolvedSegments(video, audio, duration, is_live)

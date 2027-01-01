@@ -11,35 +11,35 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 
 from ..config import Config
-from ..errors import BrowserUnavailableError, DetectionError
-from ..models import DiscoveryMethod, MediaSource, RequestContext
-from .patterns import classify_content_type, classify_url, is_likely_noise
-
-# 재생 컨트롤로 흔히 쓰이는 선택자들. 위에서부터 하나씩 눌러본다.
-# video 엘리먼트 클릭은 효과가 없는 경우가 많아 맨 뒤에 둔다.
-_PLAY_SELECTORS = (
-    "button[aria-label*='재생']",
-    "button[aria-label*='Play' i]",
-    "button[title*='재생']",
-    "button[title*='Play' i]",
-    ".vjs-big-play-button",
-    ".jw-icon-playback",
-    ".plyr__control--overlaid",
-    ".ytp-large-play-button",
-    "[class*='play-button']",
-    "[class*='playButton']",
-    "[class*='play_button']",
-    "[id*='play']",
-    "[class*='btn-play']",
-    "[data-testid*='play']",
-    "video",
+from ..cookies import from_playwright
+from ..errors import DetectionError
+from ..models import (
+    DiscoveryMethod,
+    MediaKind,
+    MediaSource,
+    RequestContext,
+    SubtitleTrack,
 )
+from .browser_session import open_context
+from .patterns import (
+    classify_content_type,
+    classify_url,
+    is_likely_noise,
+    sniff_manifest,
+)
+from .playback import start_playback
 
-# 버튼 안의 글자로 찾는 경우. aria-label 도 class 도 없는 평범한 버튼을 잡는다.
-_PLAY_TEXTS = ("재생", "play", "시청", "바로보기", "보기", "시작")
+# 확장자가 없는 매니페스트가 흔히 달고 오는 형식들
+_OPAQUE_TYPES = frozenset(
+    {"", "application/octet-stream", "binary/octet-stream", "text/plain",
+     "application/xml", "text/xml"}
+)
+_MAX_MANIFEST_BYTES = 5_000_000
+_SEGMENT_PATH_RE = re.compile(r"\.(?:ts|m4s|aac|key|bin|wasm|js|css)(?:$|\?)", re.I)
 
 _NAV_ERROR_HINTS = {
     "net::ERR_NAME_NOT_RESOLVED": "주소의 도메인을 찾을 수 없습니다.",
@@ -47,6 +47,10 @@ _NAV_ERROR_HINTS = {
     "net::ERR_CERT": "TLS 인증서 문제로 접속하지 못했습니다.",
     "Timeout": "페이지가 제한 시간 안에 열리지 않았습니다.",
 }
+
+_TRACKS_SCRIPT = """() => [...document.querySelectorAll('track')]
+    .filter(t => t.src && ['subtitles', 'captions'].includes(t.kind))
+    .map(t => ({url: t.src, language: t.srclang, name: t.label, def: t.default}))"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +60,7 @@ class SniffResult:
     sources: tuple[MediaSource, ...]
     title: str | None
     final_url: str
+    subtitles: tuple[SubtitleTrack, ...] = ()
 
 
 def _describe_nav_error(message: str) -> str | None:
@@ -65,165 +70,158 @@ def _describe_nav_error(message: str) -> str | None:
     return None
 
 
-async def _click_if_present(page, locator) -> bool:
-    """존재하면 클릭한다. 실패는 조용히 무시하고 False 를 돌려준다."""
+def _total_size(headers: dict[str, str]) -> int | None:
+    """응답이 일부분(206)이면 content-range 에서 전체 크기를 읽는다."""
+    raw = headers.get("content-range", "").rpartition("/")[2]
+    if not raw:
+        raw = headers.get("content-length", "")
+    return int(raw) if raw.isdigit() else None
+
+
+async def _classify(response) -> MediaKind | None:
+    """주소 -> 형식 -> 본문 순으로 미디어인지 판정한다."""
+    content_type = response.headers.get("content-type")
+    kind = classify_url(response.url) or classify_content_type(content_type)
+    if kind is not None:
+        return kind
+
+    base = (content_type or "").split(";", 1)[0].strip().lower()
+    size = response.headers.get("content-length", "")
+    if (
+        base not in _OPAQUE_TYPES
+        or response.request.resource_type not in {"xhr", "fetch", "media"}
+        or _SEGMENT_PATH_RE.search(response.url)
+        or (size.isdigit() and int(size) > _MAX_MANIFEST_BYTES)
+    ):
+        return None
     try:
-        if await locator.count() == 0:
-            return False
-        await locator.first.click(timeout=1500, force=True)
-        return True
+        return sniff_manifest(await response.body())
     except Exception:
-        return False
+        return None  # 페이지가 닫히면 본문을 읽을 수 없다
 
 
-async def _try_start_playback(page, is_done) -> None:
-    """재생을 유도한다. 실패해도 조용히 넘어간다.
+class _Collector:
+    """응답을 지켜보며 미디어 소스를 모은다."""
 
-    많은 플레이어가 사용자가 재생을 누르기 전에는 매니페스트를 요청하지 않는다.
-    한 번 클릭했다고 멈추지 않는다 — 클릭이 헛방일 수 있으므로 매니페스트가
-    실제로 보일 때까지 여러 방법을 차례로 시도한다.
-    """
-    # 1) video 엘리먼트에 직접 play() 요청
-    try:
-        await page.evaluate(
-            """() => {
-                document.querySelectorAll('video').forEach(v => {
-                    v.muted = true;
-                    const p = v.play();
-                    if (p && p.catch) p.catch(() => {});
-                });
-            }"""
-        )
-    except Exception:
-        pass
+    def __init__(self, page) -> None:
+        self._page = page
+        self._found: dict[str, MediaSource] = {}
+        self._tasks: set[asyncio.Task] = set()
 
-    await page.wait_for_timeout(600)
-    if is_done():
-        return
+    @property
+    def has_any(self) -> bool:
+        return bool(self._found)
 
-    # 2) 버튼 안의 글자로 찾기 — aria-label 도 class 도 없는 평범한 버튼용
-    for text in _PLAY_TEXTS:
-        locator = page.locator(
-            f"button:has-text('{text}'), a:has-text('{text}'), "
-            f"[role='button']:has-text('{text}')"
-        )
-        if await _click_if_present(page, locator):
-            await page.wait_for_timeout(1200)
-            if is_done():
-                return
+    def on_response(self, response) -> None:
+        task = asyncio.ensure_future(self._inspect(response))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
-    # 3) 알려진 플레이어 선택자
-    for selector in _PLAY_SELECTORS:
-        if await _click_if_present(page, page.locator(selector)):
-            await page.wait_for_timeout(1200)
-            if is_done():
-                return
+    async def settle(self) -> None:
+        """검사 중이던 응답을 마무리한다."""
+        if self._tasks:
+            await asyncio.wait(set(self._tasks), timeout=3)
 
-
-async def _collect(page_url: str, config: Config) -> SniffResult:
-    """실제 스니핑 본체. Playwright 컨텍스트 안에서만 호출된다."""
-    from playwright.async_api import async_playwright
-
-    found: dict[str, MediaSource] = {}
-
-    async with async_playwright() as pw:
+    async def _inspect(self, response) -> None:
+        url = response.url
+        if response.status >= 400 or url in self._found or is_likely_noise(url):
+            return
+        kind = await _classify(response)
+        if kind is None:
+            return
         try:
-            browser = await pw.chromium.launch(headless=not config.headed)
-        except Exception as exc:
-            raise BrowserUnavailableError(
-                "Chromium 을 실행할 수 없습니다.",
-                hint="python -m playwright install chromium 을 실행하세요.",
-            ) from exc
+            headers = await response.request.all_headers()
+        except Exception:
+            headers = dict(response.request.headers)
 
-        context = await browser.new_context(
-            user_agent=config.user_agent,
-            ignore_https_errors=not config.verify_tls,
-            viewport={"width": 1366, "height": 768},
-        )
-        page = await context.new_page()
-
-        async def on_response(response) -> None:
-            url = response.url
-            if url in found or is_likely_noise(url):
-                return
-
-            content_type = response.headers.get("content-type")
-            kind = classify_url(url) or classify_content_type(content_type)
-            if kind is None:
-                return
-
-            try:
-                headers = await response.request.all_headers()
-            except Exception:
-                headers = dict(response.request.headers)
-
-            raw_length = response.headers.get("content-length")
-            try:
-                content_length = int(raw_length) if raw_length else None
-            except ValueError:
-                content_length = None
-
-            found[url] = MediaSource(
+        self._found.setdefault(
+            url,
+            MediaSource(
                 url=url,
                 kind=kind,
-                context=RequestContext(headers=headers, page_url=page.url),
+                context=RequestContext(
+                    headers=headers, page_url=self._page.url, origin_url=url
+                ),
                 found_by=DiscoveryMethod.BROWSER,
-                content_type=content_type,
-                content_length=content_length,
-            )
+                content_type=response.headers.get("content-type"),
+                content_length=_total_size(response.headers),
+            ),
+        )
 
-        page.on("response", lambda r: asyncio.ensure_future(on_response(r)))
+    def results(self, cookies) -> tuple[MediaSource, ...]:
+        """점수순 목록. 세그먼트 서버용 쿠키까지 함께 담는다."""
+        ordered = sorted(self._found.values(), key=lambda s: s.score, reverse=True)
+        return tuple(
+            replace(s, context=replace(s.context, cookies=cookies)) for s in ordered
+        )
 
+
+async def _open_page(page, page_url: str, config: Config) -> None:
+    try:
+        await page.goto(
+            page_url,
+            wait_until="domcontentloaded",
+            timeout=int(config.timeout * 1000),
+        )
+    except Exception as exc:
+        message = str(exc)
+        raise DetectionError(
+            f"페이지를 열지 못했습니다: {page_url}",
+            hint=_describe_nav_error(message) or message.splitlines()[0],
+        ) from exc
+
+
+async def _wait_for_media(page, collector: _Collector, config: Config) -> None:
+    """재생을 유도하고 매니페스트가 오갈 시간을 준다."""
+    # 자동 재생되는 사이트를 위해 먼저 잠깐 기다린다
+    await page.wait_for_timeout(1500)
+    if not collector.has_any:
+        await start_playback(page, lambda: collector.has_any)
+
+    waited, step = 0.0, 0.5
+    while waited < config.browser_wait:
+        if collector.has_any and waited >= 2.0:
+            break
+        await page.wait_for_timeout(int(step * 1000))
+        waited += step
+    await collector.settle()
+
+
+async def _read_tracks(page) -> tuple[SubtitleTrack, ...]:
+    """모든 프레임의 <track> 자막을 모은다."""
+    found: dict[str, SubtitleTrack] = {}
+    for frame in page.frames:
         try:
-            await page.goto(
-                page_url,
-                wait_until="domcontentloaded",
-                timeout=int(config.timeout * 1000),
+            rows = await frame.evaluate(_TRACKS_SCRIPT)
+        except Exception:
+            continue  # 접근할 수 없는 프레임
+        for row in rows:
+            found.setdefault(
+                row["url"],
+                SubtitleTrack(
+                    url=row["url"],
+                    language=row["language"] or None,
+                    name=row["name"] or None,
+                    is_default=bool(row["def"]),
+                ),
             )
-        except Exception as exc:
-            await browser.close()
-            message = str(exc)
-            raise DetectionError(
-                f"페이지를 열지 못했습니다: {page_url}",
-                hint=_describe_nav_error(message) or message.splitlines()[0],
-            ) from exc
-
-        # 자동 재생되는 사이트를 위해 먼저 잠깐 기다린다
-        await page.wait_for_timeout(1500)
-
-        if not found:
-            await _try_start_playback(page, lambda: bool(found))
-
-        # 재생이 시작되고 매니페스트가 오갈 시간을 준다
-        deadline = config.browser_wait
-        waited = 0.0
-        step = 0.5
-        while waited < deadline:
-            if found and waited >= 2.0:
-                break
-            await page.wait_for_timeout(int(step * 1000))
-            waited += step
-
-        title = await page.title()
-        final_url = page.url
-        await browser.close()
-
-    sources = sorted(found.values(), key=lambda s: s.score, reverse=True)
-    return SniffResult(
-        sources=tuple(sources),
-        title=title.strip() or None if title else None,
-        final_url=final_url,
-    )
+    return tuple(found.values())
 
 
 async def sniff_page(page_url: str, config: Config) -> SniffResult:
     """브라우저로 페이지를 열어 스트리밍 소스를 찾는다."""
-    try:
-        import playwright  # noqa: F401
-    except ImportError as exc:
-        raise BrowserUnavailableError(
-            "playwright 가 설치되어 있지 않습니다.",
-            hint="pip install playwright && python -m playwright install chromium",
-        ) from exc
+    async with open_context(config) as context:
+        page = await context.new_page()
+        collector = _Collector(page)
+        page.on("response", collector.on_response)
 
-    return await _collect(page_url, config)
+        await _open_page(page, page_url, config)
+        await _wait_for_media(page, collector, config)
+
+        title = (await page.title() or "").strip()
+        return SniffResult(
+            sources=collector.results(from_playwright(await context.cookies())),
+            title=title or None,
+            final_url=page.url,
+            subtitles=await _read_tracks(page),
+        )

@@ -119,3 +119,93 @@ class TestParseMpdErrors:
         empty = '<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"></MPD>'
         with pytest.raises(ManifestError):
             parse_mpd(empty, BASE)
+
+
+def _mpd(body: str, attrs: str = 'mediaPresentationDuration="PT8S"') -> str:
+    return f'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" {attrs}>{body}</MPD>'
+
+
+def _video(inner: str, set_level: str = "") -> str:
+    return (
+        f'<AdaptationSet mimeType="video/mp4">{set_level}'
+        f'<Representation id="v" bandwidth="9" width="1280" height="720">{inner}'
+        "</Representation></AdaptationSet>"
+    )
+
+
+def _names(stream) -> list[str]:
+    return [s.url.rsplit("/", 1)[-1] for s in stream.segments]
+
+
+class TestAddressingModes:
+    def test_representation_template_overrides_parent(self):
+        own = '<SegmentTemplate media="own$Number$.m4s" duration="4"/>'
+        parent = '<SegmentTemplate media="parent$Number$.m4s" duration="4"/>'
+        result = parse_mpd(_mpd(f"<Period>{_video(own, parent)}</Period>"), BASE)
+        assert _names(result.video[0]) == ["own1.m4s", "own2.m4s"]
+
+    def test_template_attributes_are_inherited(self):
+        own = '<SegmentTemplate><SegmentTimeline><S t="0" d="40"/></SegmentTimeline></SegmentTemplate>'
+        parent = '<SegmentTemplate media="p$Time$.m4s" timescale="10"/>'
+        result = parse_mpd(_mpd(f"<Period>{_video(own, parent)}</Period>"), BASE)
+        assert _names(result.video[0]) == ["p0.m4s"]
+        assert result.video[0].segments[0].duration == pytest.approx(4.0)
+
+    def test_open_ended_timeline_repeat_fills_the_period(self):
+        own = (
+            '<SegmentTemplate media="s$Number$.m4s" timescale="1">'
+            '<SegmentTimeline><S t="0" d="2" r="-1"/></SegmentTimeline></SegmentTemplate>'
+        )
+        result = parse_mpd(_mpd(f"<Period>{_video(own)}</Period>"), BASE)
+        assert _names(result.video[0]) == ["s1.m4s", "s2.m4s", "s3.m4s", "s4.m4s"]
+
+    def test_segment_list(self):
+        own = (
+            '<SegmentList duration="4"><Initialization sourceURL="i.mp4"/>'
+            '<SegmentURL media="a.m4s"/><SegmentURL media="b.m4s" mediaRange="10-19"/>'
+            "</SegmentList>"
+        )
+        stream = parse_mpd(_mpd(f"<Period>{_video(own)}</Period>"), BASE).video[0]
+        assert _names(stream) == ["i.mp4", "a.m4s", "b.m4s"]
+        assert stream.segments[0].is_init is True
+        assert stream.segments[2].byte_range == (10, 10)
+
+    def test_segment_base_is_one_whole_file(self):
+        own = '<BaseURL>v720.mp4</BaseURL><SegmentBase indexRange="100-200"/>'
+        stream = parse_mpd(_mpd(f"<Period>{_video(own)}</Period>"), BASE).video[0]
+        assert _names(stream) == ["v720.mp4"]
+        assert stream.segments[0].byte_range is None
+
+
+class TestMultiPeriod:
+    def test_periods_are_joined_into_one_variant(self):
+        def period(n: int) -> str:
+            tpl = (
+                f'<SegmentTemplate media="p{n}-$Number$.m4s" '
+                f'initialization="i{n}.mp4" duration="4"/>'
+            )
+            return f'<Period duration="PT8S">{_video("", tpl)}</Period>'
+
+        body = period(1) + period(2)
+        result = parse_mpd(_mpd(body, 'mediaPresentationDuration="PT16S"'), BASE)
+        assert len(result.video) == 1
+        assert _names(result.video[0]) == [
+            "i1.mp4", "p1-1.m4s", "p1-2.m4s", "i2.mp4", "p2-1.m4s", "p2-2.m4s",
+        ]
+        assert [s.index for s in result.video[0].segments] == list(range(6))
+
+
+class TestNonAudioSets:
+    def test_text_and_image_sets_are_not_audio(self):
+        extra = (
+            '<AdaptationSet mimeType="text/vtt" lang="ko">'
+            '<Representation id="t"><BaseURL>ko.vtt</BaseURL></Representation></AdaptationSet>'
+            '<AdaptationSet mimeType="image/jpeg">'
+            '<SegmentTemplate media="t$Number$.jpg" duration="4"/>'
+            '<Representation id="i"/></AdaptationSet>'
+        )
+        own = '<SegmentTemplate media="s$Number$.m4s" duration="4"/>'
+        result = parse_mpd(_mpd(f"<Period>{_video(own)}{extra}</Period>"), BASE)
+        assert result.audio == ()
+        assert [t.language for t in result.subtitles] == ["ko"]
+        assert result.subtitles[0].segments[0].url.endswith("/ko.vtt")
